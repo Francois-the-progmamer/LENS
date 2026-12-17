@@ -3,4 +3,6 @@ dist/
 .env
 .env.*
 !.env.example
+.lens-data.json
+public/uploads/
 npm-debug.log*

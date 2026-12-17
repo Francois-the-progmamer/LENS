@@ -1,31 +1,27 @@
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
+import { signInWithGooglePopup } from './firebaseAuth';
 
 const projectUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
 const publishableKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim();
 const mongoApiEnabled = import.meta.env.VITE_MONGO_API_ENABLED !== 'false';
 const mongoApiBase = (import.meta.env.VITE_MONGO_API_URL || '/api').replace(/\/$/, '');
-const sessionKey = 'lens-mongo-session';
 
 export let supabaseConfigError = '';
 
-function readSession() {
-  try {
-    const value = JSON.parse(localStorage.getItem(sessionKey) || 'null');
-    return value?.access_token ? value : null;
-  } catch {
-    return null;
-  }
-}
+let memorySession = null;
+let sessionResolved = false;
 
-function writeSession(session) {
-  if (session) localStorage.setItem(sessionKey, JSON.stringify(session));
-  else localStorage.removeItem(sessionKey);
+function setMemorySession(nextSession) {
+  memorySession = nextSession?.user ? nextSession : null;
+  sessionResolved = true;
+  return memorySession;
 }
 
 async function mongoRequest(path, { method = 'GET', body, auth = true } = {}) {
-  const session = readSession();
   const headers = { 'Content-Type': 'application/json' };
-  if (auth && session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
+  if (auth && memorySession?.access_token) {
+    headers.Authorization = `Bearer ${memorySession.access_token}`;
+  }
   let response;
   try {
     response = await fetch(`${mongoApiBase}${path}`, {
@@ -185,30 +181,53 @@ function notifyMongoAuth(session) {
   }
 }
 
+function extractNextPath(redirectUrl) {
+  if (!redirectUrl) return '/';
+  try {
+    const parsed = new URL(redirectUrl, window.location.origin);
+    return safeReturnPath(parsed.searchParams.get('next') || '/', '/');
+  } catch {
+    return '/';
+  }
+}
+
 const mongoAuth = {
   async getSession() {
-    const local = readSession();
-    if (!local) return { data: { session: null }, error: null };
     try {
-      const result = await mongoRequest('/auth/session');
-      if (!result.session) writeSession(null);
-      return { data: { session: result.session }, error: null };
+      const result = await mongoRequest('/auth/session', { auth: Boolean(memorySession?.access_token) });
+      const next = setMemorySession(result.session || null);
+      return { data: { session: next }, error: null };
     } catch (error) {
+      setMemorySession(null);
       return { data: { session: null }, error };
     }
   },
+  async syncSession() {
+    const response = await this.getSession();
+    notifyMongoAuth(response.data.session);
+    return response;
+  },
   async getUser() {
-    const session = readSession();
-    return { data: { user: session?.user || null }, error: null };
+    if (memorySession?.user) {
+      return { data: { user: memorySession.user }, error: null };
+    }
+    const { data, error } = await this.getSession();
+    return { data: { user: data.session?.user || null }, error };
   },
   async signUp({ email, password, options }) {
     try {
       const result = await mongoRequest('/auth/signup', {
         method: 'POST',
-        body: { email, password, displayName: options?.data?.display_name || '' },
+        auth: false,
+        body: {
+          email,
+          password,
+          displayName: options?.data?.display_name || '',
+          next: extractNextPath(options?.emailRedirectTo),
+        },
       });
-      writeSession(result.session);
-      notifyMongoAuth(result.session);
+      const next = setMemorySession(result.session || null);
+      notifyMongoAuth(next);
       return { data: result, error: null };
     } catch (error) {
       return { data: null, error };
@@ -218,10 +237,11 @@ const mongoAuth = {
     try {
       const result = await mongoRequest('/auth/signin', {
         method: 'POST',
+        auth: false,
         body: { email, password },
       });
-      writeSession(result.session);
-      notifyMongoAuth(result.session);
+      const next = setMemorySession(result.session || null);
+      notifyMongoAuth(next);
       return { data: result, error: null };
     } catch (error) {
       return { data: null, error };
@@ -233,47 +253,126 @@ const mongoAuth = {
     } catch (error) {
       return { error };
     }
-    writeSession(null);
+    setMemorySession(null);
     notifyMongoAuth(null);
     return { error: null };
   },
   async resetPasswordForEmail(email) {
     try {
-      await mongoRequest('/auth/password-reset', { method: 'POST', body: { email } });
+      await mongoRequest('/auth/password-reset', { method: 'POST', auth: false, body: { email } });
       return { data: {}, error: null };
     } catch (error) {
       return { data: null, error };
     }
   },
-  async resend({ email }) {
+  async resend({ type = 'signup', email }) {
     try {
-      await mongoRequest('/auth/password-reset', { method: 'POST', body: { email } });
+      await mongoRequest('/auth/resend-verification', {
+        method: 'POST',
+        auth: false,
+        body: { type, email },
+      });
       return { data: {}, error: null };
     } catch (error) {
       return { data: null, error };
     }
   },
-  async updateUser({ password, email } = {}) {
+  async verifyEmail({ token, type = 'signup' }) {
     try {
-      if (password) await mongoRequest('/auth/update-password', { method: 'POST', body: { password } });
-      if (email) await mongoRequest('/auth/update-email', { method: 'POST', body: { email } });
-      return { data: { user: readSession()?.user || null }, error: null };
+      const result = await mongoRequest('/auth/verify-email', {
+        method: 'POST',
+        auth: false,
+        body: { token, type },
+      });
+      const next = setMemorySession(result.session || null);
+      notifyMongoAuth(next);
+      return { data: result, error: null };
+    } catch (error) {
+      return { data: null, error };
+    }
+  },
+  async verifyRecovery({ token }) {
+    try {
+      const result = await mongoRequest('/auth/verify-recovery', {
+        method: 'POST',
+        auth: false,
+        body: { token },
+      });
+      const next = setMemorySession(result.session || null);
+      notifyMongoAuth(next);
+      return { data: result, error: null };
+    } catch (error) {
+      return { data: null, error };
+    }
+  },
+  async updateUser({ password, email, nonce } = {}) {
+    try {
+      if (password) {
+        await mongoRequest('/auth/update-password', {
+          method: 'POST',
+          body: { password, nonce },
+        });
+      }
+      if (email) {
+        await mongoRequest('/auth/update-email', {
+          method: 'POST',
+          body: { email },
+        });
+      }
+      const { data } = await this.syncSession();
+      return { data: { user: data.session?.user || null }, error: null };
     } catch (error) {
       return { data: null, error };
     }
   },
   async reauthenticate() {
-    const session = readSession();
-    if (!session) return { data: null, error: new Error('Sign in again before changing account security settings.') };
-    return { data: { success: true }, error: null };
+    try {
+      await mongoRequest('/auth/reauthenticate', { method: 'POST' });
+      return { data: { success: true }, error: null };
+    } catch (error) {
+      return { data: null, error };
+    }
   },
-  async signInWithOAuth() {
-    return { data: null, error: new Error('Google sign-in is not connected to the local Mongo backend.') };
+  async getGoogleOAuthUrl(next = '/') {
+    const result = await mongoRequest(`/auth/google/url?next=${encodeURIComponent(safeReturnPath(next, '/'))}`, {
+      auth: false,
+    });
+    if (!result?.url) {
+      throw new Error('Google sign-in URL could not be prepared.');
+    }
+    return result.url;
+  },
+  async signInWithFirebaseGoogle() {
+    try {
+      const { idToken } = await signInWithGooglePopup();
+      const result = await mongoRequest('/auth/firebase', {
+        method: 'POST',
+        auth: false,
+        body: { idToken },
+      });
+      const next = setMemorySession(result.session || null);
+      notifyMongoAuth(next);
+      return { data: result, error: null };
+    } catch (error) {
+      return { data: null, error };
+    }
+  },
+  async signInWithOAuth({ provider, options } = {}) {
+    if (provider !== 'google') {
+      return { data: null, error: new Error(`OAuth provider ${provider || 'unknown'} is not supported.`) };
+    }
+    try {
+      const url = await this.getGoogleOAuthUrl(extractNextPath(options?.redirectTo));
+      return { data: { url }, error: null };
+    } catch (error) {
+      return { data: null, error };
+    }
   },
   onAuthStateChange(callback) {
     mongoAuthListeners.add(callback);
-    const session = readSession();
-    window.setTimeout(() => callback(session ? 'SIGNED_IN' : 'SIGNED_OUT', session), 0);
+    if (sessionResolved) {
+      window.setTimeout(() => callback(memorySession ? 'SIGNED_IN' : 'SIGNED_OUT', memorySession), 0);
+    }
     return { data: { subscription: { unsubscribe: () => mongoAuthListeners.delete(callback) } } };
   },
 };
@@ -281,13 +380,12 @@ const mongoAuth = {
 const mongoStorage = {
   from(bucket) {
     return {
-      async upload(filePath, file, options = {}) {
+      async upload(filePath, file) {
         const form = new FormData();
         form.append('file', file);
-        const session = readSession();
         const response = await fetch(`${mongoApiBase}/uploads/${encodeURIComponent(bucket)}`, {
           method: 'POST',
-          headers: session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {},
+          headers: memorySession?.access_token ? { Authorization: `Bearer ${memorySession.access_token}` } : {},
           credentials: 'include',
           body: form,
         });
@@ -375,8 +473,36 @@ if (mongoApiEnabled) {
 }
 
 export { supabase };
+export const isMongoBackend = mongoApiEnabled;
 export const googleOAuthEnabled = import.meta.env.VITE_GOOGLE_OAUTH_ENABLED === 'true';
 export const backendConfigured = Boolean(supabase);
+
+export async function getAuthConfig() {
+  if (!mongoApiEnabled) {
+    const enabled = import.meta.env.VITE_GOOGLE_OAUTH_ENABLED === 'true';
+    return {
+      googleOAuthEnabled: enabled,
+      googleAuthMode: enabled ? 'oauth' : 'none',
+      emailDeliveryEnabled: true,
+    };
+  }
+  try {
+    const config = await mongoRequest('/auth/config', { auth: false });
+    const enabled = Boolean(config?.googleOAuthEnabled);
+    return {
+      googleOAuthEnabled: enabled,
+      googleAuthMode: config?.googleAuthMode || (enabled ? 'oauth' : 'none'),
+      emailDeliveryEnabled: Boolean(config?.emailDeliveryEnabled),
+    };
+  } catch {
+    const enabled = import.meta.env.VITE_GOOGLE_OAUTH_ENABLED === 'true';
+    return {
+      googleOAuthEnabled: enabled,
+      googleAuthMode: enabled ? 'oauth' : 'none',
+      emailDeliveryEnabled: false,
+    };
+  }
+}
 
 export function requireSupabase() {
   if (!supabase) throw new Error(supabaseConfigError || 'LENS backend is not configured.');
@@ -408,8 +534,17 @@ export function authErrorMessage(error) {
   if (message.includes('weak password') || message.includes('at least 12')) {
     return 'Choose a stronger password with at least 12 characters.';
   }
-  if (message.includes('provider is not enabled')) {
-    return 'Google sign-in is not enabled for this LENS project yet.';
+  if (code === 'auth/popup-blocked') {
+    return 'Allow popups for this site in your browser to continue with Google sign-in.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google sign-in was closed before finishing. Please try again.';
+  }
+  if (code === 'provider_not_enabled' || message.includes('provider is not enabled')) {
+    return 'Google sign-in is currently unavailable on this server.';
+  }
+  if (code === 'email_not_configured') {
+    return error?.message || 'SMTP email delivery is not configured on this server yet.';
   }
   return error?.message || 'The request could not be completed. Please try again.';
 }

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { supabase } from '../lib/supabase';
+import { getAuthConfig, googleOAuthEnabled as defaultGoogleOAuthEnabled, supabase } from '../lib/supabase';
 
 const AuthContext = createContext(null);
 const SavedPlacesContext = createContext(null);
@@ -20,6 +20,11 @@ export function AuthProvider({ children }) {
   const [role, setRole] = useState(null);
   const [loading, setLoading] = useState(Boolean(supabase));
   const [authError, setAuthError] = useState('');
+  const [authCapabilities, setAuthCapabilities] = useState({
+    googleOAuthEnabled: defaultGoogleOAuthEnabled,
+    googleAuthMode: 'firebase',
+    emailDeliveryEnabled: false,
+  });
   const generation = useRef(0);
 
   const loadAccess = useCallback(async (userId, currentGeneration) => {
@@ -43,6 +48,14 @@ export function AuthProvider({ children }) {
     setProfile(profileResult.data);
     setRole(currentRole);
     setAuthError('');
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getAuthConfig().then((capabilities) => {
+      if (active) setAuthCapabilities(capabilities);
+    });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -102,6 +115,14 @@ export function AuthProvider({ children }) {
     await loadAccess(session.user.id, generation.current);
   }, [loadAccess, session?.user]);
 
+  const refreshSession = useCallback(async () => {
+    if (!supabase) return null;
+    const result = typeof supabase.auth.syncSession === 'function'
+      ? await supabase.auth.syncSession()
+      : await supabase.auth.getSession();
+    return result?.data?.session || null;
+  }, []);
+
   const value = useMemo(() => ({
     configured: Boolean(supabase),
     user: session?.user || null,
@@ -110,8 +131,12 @@ export function AuthProvider({ children }) {
     role,
     loading,
     authError,
+    googleOAuthEnabled: authCapabilities.googleOAuthEnabled,
+    googleAuthMode: authCapabilities.googleAuthMode,
+    emailDeliveryEnabled: authCapabilities.emailDeliveryEnabled,
     refreshProfile,
-  }), [session, profile, role, loading, authError, refreshProfile]);
+    refreshSession,
+  }), [session, profile, role, loading, authError, authCapabilities, refreshProfile, refreshSession]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

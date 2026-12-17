@@ -7,42 +7,197 @@ import cookieParser from 'cookie-parser';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MongoClient, ObjectId } from 'mongodb';
+import { createMockDb } from './mock-mongo.mjs';
+import { ensureAccount } from './seed-account.mjs';
+import {
+  isEmailConfigured,
+  passwordResetEmailTemplate,
+  reauthCodeEmailTemplate,
+  sendMail,
+  verificationEmailTemplate,
+} from './mailer.mjs';
+import {
+  consumeOAuthState,
+  createOAuthState,
+  getAppUrl,
+  getRedirectUri,
+  isAllowedRequestOrigin,
+  renderOAuthCallbackHtml,
+  SESSION_COOKIE_NAME,
+  sessionCookieOptions,
+  sha256Hex,
+  STATE_COOKIE_NAME,
+  stateCookieOptions,
+} from './oauth.mjs';
 
 const app = express();
-const port = Number(process.env.API_PORT || 8787);
+app.set('trust proxy', 1);
+
+const port = Number(process.env.PORT || process.env.API_PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
-const host = process.env.API_HOST || (isProduction ? '0.0.0.0' : '127.0.0.1');
-const mongoUri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
-const databaseName = process.env.MONGODB_DATABASE || 'lens';
-const defaultJwtSecret = 'lens-local-development-secret-change-before-production';
-const jwtSecret = process.env.LENS_JWT_SECRET || defaultJwtSecret;
-if (isProduction && (jwtSecret === defaultJwtSecret || jwtSecret.length < 32 || jwtSecret.startsWith('replace-with-'))) {
-  throw new Error('Production requires a unique LENS_JWT_SECRET of at least 32 characters.');
+const host = process.env.API_HOST || '0.0.0.0';
+const mongoUri = (process.env.MONGODB_URI || '').trim();
+const databaseName = (process.env.MONGODB_DATABASE || 'lens').trim();
+
+const configuredJwtSecret = (process.env.LENS_JWT_SECRET || '').trim();
+async function resolveRuntimeJwtSecret() {
+  if (configuredJwtSecret && !configuredJwtSecret.startsWith('replace-with-') && configuredJwtSecret.length >= 32) {
+    return configuredJwtSecret;
+  }
+  const secretPath = path.join(os.tmpdir(), 'lens-runtime-jwt.key');
+  try {
+    const existing = (await readFile(secretPath, 'utf8')).trim();
+    if (existing.length >= 32) return existing;
+  } catch {
+    // Generate a new runtime secret below
+  }
+  const generated = randomBytes(32).toString('hex');
+  try {
+    await writeFile(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Non-fatal if temp directory is read-only
+  }
+  return generated;
 }
-if (isProduction && !process.env.MONGODB_URI) {
-  throw new Error('Production requires MONGODB_URI to be configured.');
-}
-if (isProduction && /(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/,?]|$)/i.test(mongoUri)) {
-  throw new Error('Production MONGODB_URI must point to a remote database, not loopback.');
-}
-if (isProduction && process.env.LOCAL_AUTO_VERIFY === 'true') {
-  throw new Error('LOCAL_AUTO_VERIFY must not be enabled in production.');
-}
+const jwtSecret = await resolveRuntimeJwtSecret();
+
 const allowedOrigins = new Set((process.env.LENS_ALLOWED_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean));
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadDir = path.resolve(__dirname, '../public/uploads');
 await mkdir(uploadDir, { recursive: true });
 
+let firebaseProjectId = '';
+try {
+  const rawFirebaseConfig = await readFile(path.resolve(__dirname, '../firebase-applet-config.json'), 'utf8');
+  const parsedFirebaseConfig = JSON.parse(rawFirebaseConfig);
+  firebaseProjectId = String(parsedFirebaseConfig?.projectId || '').trim();
+} catch {
+  firebaseProjectId = '';
+}
+
+function hasDirectGoogleOAuth() {
+  return Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
+}
+
+function isFirebaseGoogleConfigured() {
+  return Boolean(firebaseProjectId);
+}
+
+function googleAuthMode() {
+  if (hasDirectGoogleOAuth()) return 'oauth';
+  if (isFirebaseGoogleConfigured()) return 'firebase';
+  return 'none';
+}
+
+function isGoogleOAuthConfigured() {
+  return hasDirectGoogleOAuth() || isFirebaseGoogleConfigured();
+}
+
+const googleCertCache = { certs: null, expiresAt: 0 };
+
+async function fetchGoogleFirebaseCerts(forceRefresh = false) {
+  if (!forceRefresh && googleCertCache.certs && Date.now() < googleCertCache.expiresAt) {
+    return googleCertCache.certs;
+  }
+  const response = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+  if (!response.ok) {
+    throw new Error('Could not retrieve Google token verification certificates.');
+  }
+  const certs = await response.json();
+  const cacheControl = response.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3600 * 1000;
+  googleCertCache.certs = certs;
+  googleCertCache.expiresAt = Date.now() + Math.max(60_000, maxAgeMs);
+  return certs;
+}
+
+async function verifyFirebaseIdToken(idToken) {
+  if (!firebaseProjectId || typeof idToken !== 'string' || !idToken.trim()) {
+    throw new Error('Invalid sign-in token.');
+  }
+  const decoded = jwt.decode(idToken, { complete: true });
+  const kid = decoded?.header?.kid;
+  if (decoded?.header?.alg !== 'RS256' || typeof kid !== 'string' || !kid) {
+    throw new Error('Malformed Google sign-in token.');
+  }
+  let certs = await fetchGoogleFirebaseCerts(false);
+  if (!certs[kid]) {
+    certs = await fetchGoogleFirebaseCerts(true);
+  }
+  const certPem = certs[kid];
+  if (!certPem) {
+    throw new Error('Unknown signing key on Google sign-in token.');
+  }
+  const payload = jwt.verify(idToken, certPem, {
+    algorithms: ['RS256'],
+    audience: firebaseProjectId,
+    issuer: `https://securetoken.google.com/${firebaseProjectId}`,
+  });
+  if (!payload || typeof payload !== 'object' || typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
+    throw new Error('Invalid subject claim on Google sign-in token.');
+  }
+  if (typeof payload.email !== 'string' || !payload.email.trim()) {
+    throw new Error('Google did not provide an email address for your account.');
+  }
+  if (payload.email_verified !== true) {
+    throw new Error('Verify your email with Google before signing in.');
+  }
+  if (Number(payload.auth_time || 0) > Math.floor(Date.now() / 1000) + 60) {
+    throw new Error('Invalid authentication timestamp on Google sign-in token.');
+  }
+  return {
+    sub: payload.sub,
+    email: payload.email.trim().toLowerCase(),
+    name: typeof payload.name === 'string' ? payload.name.trim() : '',
+  };
+}
+
+function sanitizeSafeRedirect(value, fallback = '/') {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) {
+    return fallback;
+  }
+  return value;
+}
+
+function sanitizePlainValue(value, depth = 0) {
+  if (depth > 5) return null;
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (value instanceof Date) return value;
+  if (Array.isArray(value)) return value.slice(0, 200).map((item) => sanitizePlainValue(item, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (key.startsWith('$') || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      out[key] = sanitizePlainValue(val, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 app.disable('x-powered-by');
-app.use(helmet({ crossOriginResourcePolicy: false }));
+app.use(helmet({
+  crossOriginResourcePolicy: false,
+  contentSecurityPolicy: false,
+  xFrameOptions: false,
+}));
 app.use(cors({
   origin(origin, callback) {
-    if (!origin || !isProduction || allowedOrigins.has(origin)) return callback(null, true);
+    if (!origin || !isProduction || allowedOrigins.size === 0 || allowedOrigins.has(origin) || isAllowedRequestOrigin(origin)) {
+      return callback(null, true);
+    }
     return callback(null, false);
   },
   credentials: true,
@@ -51,14 +206,35 @@ app.use(express.json({ limit: '2mb' }));
 app.use(cookieParser());
 app.use('/api', rateLimit({
   windowMs: 60 * 1000,
-  limit: 120,
+  limit: 160,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
 }));
 
-const client = new MongoClient(mongoUri);
-await client.connect();
-const db = client.db(databaseName);
+let db;
+let usingMockDb = false;
+const candidateMongoUri = mongoUri || (process.env.REQUIRE_MONGODB !== 'true' ? 'mongodb://127.0.0.1:27017' : '');
+if (candidateMongoUri) {
+  try {
+    const client = new MongoClient(candidateMongoUri, {
+      serverSelectionTimeoutMS: mongoUri ? 2500 : 1200,
+    });
+    await client.connect();
+    db = client.db(databaseName);
+    console.log(`[LENS] Connected to MongoDB database "${databaseName}" (${mongoUri ? 'configured URI' : 'local default'}).`);
+  } catch (error) {
+    if (process.env.REQUIRE_MONGODB === 'true') throw error;
+    const persistPath = path.resolve(__dirname, '../.lens-data.json');
+    console.warn(`[LENS] MongoDB unavailable (${error.message}) — using persistent local store.`);
+    db = createMockDb({ persistPath });
+    usingMockDb = true;
+  }
+} else {
+  const persistPath = path.resolve(__dirname, '../.lens-data.json');
+  console.warn('[LENS] Using persistent local store.');
+  db = createMockDb({ persistPath });
+  usingMockDb = true;
+}
 
 const collections = {
   categories: db.collection('place_categories'),
@@ -70,14 +246,23 @@ const collections = {
   users: db.collection('users'),
   profiles: db.collection('profiles'),
   roles: db.collection('user_roles'),
+  profileLocations: db.collection('profile_locations'),
+  profileFollows: db.collection('profile_follows'),
+  userAchievements: db.collection('user_achievements'),
+  contributionEvents: db.collection('contribution_events'),
+  authTokens: db.collection('auth_tokens'),
   reviews: db.collection('reviews'),
   ratings: db.collection('review_ratings'),
+  ratingCriteria: db.collection('rating_criteria'),
   reviewVotes: db.collection('review_votes'),
   reviewMedia: db.collection('review_media'),
   suggestionMedia: db.collection('place_suggestion_media'),
   uploads: db.collection('uploads'),
   comments: db.collection('comments'),
   reports: db.collection('reports'),
+  moderationCases: db.collection('moderation_cases'),
+  moderationActions: db.collection('moderation_actions'),
+  moderationAppeals: db.collection('moderation_appeals'),
   notifications: db.collection('notifications'),
   notificationPreferences: db.collection('notification_preferences'),
   saved: db.collection('saved_places'),
@@ -85,6 +270,7 @@ const collections = {
   collectionItems: db.collection('collection_items'),
   submissions: db.collection('place_suggestions'),
   correctionRequests: db.collection('place_correction_requests'),
+  platformSettings: db.collection('platform_settings'),
   audit: db.collection('audit_logs'),
   guidelines: db.collection('community_guidelines'),
   guidelineHistory: db.collection('community_guideline_history'),
@@ -103,6 +289,7 @@ await Promise.all([
   collections.comments.createIndex({ reviewId: 1, status: 1 }),
   collections.comments.createIndex({ body: 'text' }),
   collections.submissions.createIndex({ requesterId: 1, status: 1, duplicateKey: 1 }),
+  collections.authTokens.createIndex({ expiresAt: 1 }),
 ]);
 
 async function syncReviewVoteCounts(reviewId) {
@@ -125,8 +312,35 @@ function normalizeId(value) {
 function authToken(req) {
   const header = req.get('authorization');
   if (header?.startsWith('Bearer ')) return header.slice(7);
-  return req.cookies?.lens_session || null;
+  return req.cookies?.[SESSION_COOKIE_NAME] || null;
 }
+
+function hasValidOriginForCookieMutation(req) {
+  const hasBearer = Boolean(req.get('authorization')?.startsWith('Bearer '));
+  if (hasBearer) return true;
+  if (!req.cookies?.[SESSION_COOKIE_NAME]) return true;
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return true;
+  const origin = req.get('origin');
+  if (origin) return isAllowedRequestOrigin(origin, req);
+  const referer = req.get('referer');
+  if (referer) {
+    try {
+      return isAllowedRequestOrigin(new URL(referer).origin, req);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function enforceCookieOrigin(req, res, next) {
+  if (!hasValidOriginForCookieMutation(req)) {
+    return res.status(403).json({ error: 'invalid_origin', message: 'Cross-site request origin is not allowed.' });
+  }
+  return next();
+}
+
+app.use('/api', enforceCookieOrigin);
 
 function getUserFromRequest(req) {
   const token = authToken(req);
@@ -165,27 +379,28 @@ function requireRole(...allowed) {
 
 async function publicPlace(place) {
   if (!place) return null;
+  const placeId = place._id?.toHexString?.() || String(place._id);
   const [category, subcategory, address, contacts, openingHours, photos, reviewStats] = await Promise.all([
-    place.categoryId ? collections.categories.findOne({ _id: toObjectId(place.categoryId) }) : null,
-    place.subcategoryId ? collections.categories.findOne({ _id: toObjectId(place.subcategoryId) }) : null,
-    collections.addresses.findOne({ placeId: place._id.toHexString() }),
-    collections.contacts.find({ placeId: place._id.toHexString(), isPublic: true }).toArray(),
-    collections.hours.find({ placeId: place._id.toHexString() }).sort({ weekday: 1 }).toArray(),
-    collections.media.find({ placeId: place._id.toHexString(), status: 'published' }).sort({ isCover: -1, createdAt: -1 }).toArray(),
+    place.categoryId ? collections.categories.findOne({ _id: toObjectId(place.categoryId) || place.categoryId }) : null,
+    place.subcategoryId ? collections.categories.findOne({ _id: toObjectId(place.subcategoryId) || place.subcategoryId }) : null,
+    collections.addresses.findOne({ placeId }),
+    collections.contacts.find({ placeId, isPublic: true }).toArray(),
+    collections.hours.find({ placeId }).sort({ weekday: 1 }).toArray(),
+    collections.media.find({ placeId, status: 'published' }).sort({ isCover: -1, createdAt: -1 }).toArray(),
     collections.reviews.aggregate([
-      { $match: { placeId: place._id.toHexString(), status: 'published' } },
+      { $match: { placeId, status: 'published' } },
       { $group: { _id: null, averageRating: { $avg: '$overallRating' }, reviewCount: { $sum: 1 }, lastReviewedAt: { $max: '$publishedAt' } } },
     ]).toArray(),
   ]);
   const rating = reviewStats[0] || null;
   return {
-    id: place._id.toHexString(),
+    id: placeId,
     slug: place.slug,
     name: place.name,
     alternateNames: place.alternateNames || [],
     category_id: place.categoryId,
-    category: category ? [{ id: category._id.toHexString(), name: category.name, slug: category.slug }] : [],
-    subcategory: subcategory ? [{ id: subcategory._id.toHexString(), name: subcategory.name, slug: subcategory.slug }] : [],
+    category: category ? [{ id: normalizeId(category._id), name: category.name, slug: category.slug }] : [],
+    subcategory: subcategory ? [{ id: normalizeId(subcategory._id), name: subcategory.name, slug: subcategory.slug }] : [],
     address: address ? [address] : [],
     contacts: contacts.map((item) => ({ kind: item.kind, value: item.value, is_public: item.isPublic })),
     opening_hours: openingHours,
@@ -207,8 +422,9 @@ async function publicPlace(place) {
     data_source_url: place.dataSourceUrl || '',
     created_at: place.createdAt,
     updated_at: place.updatedAt,
-    averageRating: rating ? Number(rating.averageRating.toFixed(2)) : null,
+    averageRating: rating?.averageRating != null ? Number(rating.averageRating.toFixed(2)) : null,
     reviewCount: rating?.reviewCount || 0,
+    lastReviewedAt: rating?.lastReviewedAt || null,
   };
 }
 
@@ -268,6 +484,43 @@ async function removeStoredFile(filePath) {
   }
 }
 
+async function createAuthToken({ userId, type, email = null, ttlMs, numericCode = false }) {
+  const rawToken = numericCode ? String(randomInt(100000, 1000000)) : randomBytes(32).toString('hex');
+  const tokenHash = sha256Hex(`${type}:${rawToken}`);
+  await collections.authTokens.deleteMany({ userId, type });
+  await collections.authTokens.insertOne({
+    _id: tokenHash,
+    userId,
+    type,
+    email,
+    expiresAt: new Date(Date.now() + ttlMs),
+    createdAt: new Date(),
+  });
+  return rawToken;
+}
+
+async function consumeAuthToken(rawToken, type) {
+  if (!rawToken) return null;
+  const tokenHash = sha256Hex(`${type}:${String(rawToken).trim()}`);
+  const record = await collections.authTokens.findOne({ _id: tokenHash, type });
+  if (!record) return null;
+  await collections.authTokens.deleteOne({ _id: tokenHash });
+  if (new Date(record.expiresAt).getTime() <= Date.now()) return null;
+  return record;
+}
+
+async function sendSignupVerificationEmail({ userId, email, displayName, nextPath = '/' }) {
+  const rawToken = await createAuthToken({
+    userId,
+    type: 'signup',
+    email,
+    ttlMs: 24 * 60 * 60 * 1000,
+  });
+  const verifyUrl = `${getAppUrl()}/auth/callback?type=signup&token=${encodeURIComponent(rawToken)}&next=${encodeURIComponent(sanitizeSafeRedirect(nextPath))}`;
+  const template = verificationEmailTemplate({ displayName, verifyUrl });
+  await sendMail({ to: email, ...template });
+}
+
 async function seedMinimumData() {
   if (await collections.guidelines.countDocuments() === 0) {
     await collections.guidelines.insertOne({
@@ -279,6 +532,16 @@ async function seedMinimumData() {
       createdAt: new Date(),
     });
   }
+
+  if (await collections.platformSettings.countDocuments() === 0) {
+    await collections.platformSettings.insertMany([
+      { _id: 'allow_review_submissions', settingKey: 'allow_review_submissions', settingValue: true, updatedAt: new Date() },
+      { _id: 'allow_place_suggestions', settingKey: 'allow_place_suggestions', settingValue: true, updatedAt: new Date() },
+      { _id: 'allow_reports', settingKey: 'allow_reports', settingValue: true, updatedAt: new Date() },
+      { _id: 'moderation_response_target_hours', settingKey: 'moderation_response_target_hours', settingValue: 48, updatedAt: new Date() },
+    ]);
+  }
+
   if (await collections.categories.countDocuments() === 0) {
     await collections.categories.insertMany([
       { slug: 'eat-drink', name: 'Eat & drink', iconKey: 'Utensils', themeKey: 'rose', sortOrder: 1, isActive: true },
@@ -291,60 +554,305 @@ async function seedMinimumData() {
       { slug: 'more', name: 'More places', iconKey: 'Ellipsis', themeKey: 'amber', sortOrder: 8, isActive: true },
     ].map((item) => ({ ...item, createdAt: new Date() })));
   }
-  if (await collections.places.countDocuments() === 0) {
-    const category = await collections.categories.findOne({ slug: 'eat-drink' });
-    const placeId = new ObjectId();
-    await collections.places.insertOne({
-      _id: placeId,
-      slug: 'kigali-community-cafe',
-      name: 'Kigali Community Cafe',
-      alternateNames: ['Community Cafe Kigali'],
-      categoryId: category._id.toHexString(),
-      description: 'A welcoming neighborhood cafe in Kigali.',
-      status: 'published',
-      coverImageUrl: '',
-      features: ['wifi', 'outdoor-seating'],
-      operatingStatus: 'open',
-      verificationStatus: 'unverified',
-      dataSource: 'community',
-      createdBy: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    await collections.addresses.insertOne({
-      placeId: placeId.toHexString(),
-      addressLine1: 'KN 3 Avenue',
-      locality: 'Kigali',
-      district: 'Nyarugenge',
-      region: 'Kigali City',
-      countryCode: 'RW',
-      countryName: 'Rwanda',
-      latitude: -1.9536,
-      longitude: 30.0606,
-    });
+
+  if (await collections.ratingCriteria.countDocuments() === 0) {
+    const eat = await collections.categories.findOne({ slug: 'eat-drink' });
+    const stay = await collections.categories.findOne({ slug: 'stay' });
+    await collections.ratingCriteria.insertMany([
+      { _id: randomUUID(), categoryId: null, slug: 'cleanliness', label: 'Cleanliness', sortOrder: 1, isActive: true, createdAt: new Date() },
+      { _id: randomUUID(), categoryId: null, slug: 'service', label: 'Service & welcome', sortOrder: 2, isActive: true, createdAt: new Date() },
+      { _id: randomUUID(), categoryId: null, slug: 'value', label: 'Value for money', sortOrder: 3, isActive: true, createdAt: new Date() },
+      ...(eat ? [{ _id: randomUUID(), categoryId: normalizeId(eat._id), slug: 'food-quality', label: 'Food & drink quality', sortOrder: 1, isActive: true, createdAt: new Date() }] : []),
+      ...(stay ? [{ _id: randomUUID(), categoryId: normalizeId(stay._id), slug: 'comfort', label: 'Comfort & quiet', sortOrder: 1, isActive: true, createdAt: new Date() }] : []),
+    ]);
+  }
+
+  if (usingMockDb || (!isProduction && await collections.users.countDocuments() === 0)) {
+    await ensureAccount(db, 'admin@lens.place', process.env.LENS_ADMIN_PASSWORD || 'LensAdmin!2026', 'LENS Administrator', 'administrator');
+    await ensureAccount(db, 'moderator@lens.place', process.env.LENS_MODERATOR_PASSWORD || 'LensModeration!2026', 'LENS Moderator', 'moderator');
+    await ensureAccount(db, 'member@lens.place', 'LensMember!2026', 'LENS Test Member', 'registered_user');
+  }
+
+  if (usingMockDb || await collections.places.countDocuments() === 0) {
+    const subcategoriesByRoot = {
+      'eat-drink': [['cafes', 'Cafes'], ['restaurants', 'Restaurants'], ['bakeries', 'Bakeries']],
+      stay: [['guest-houses', 'Guest houses'], ['hotels', 'Hotels'], ['apartments', 'Apartments']],
+      health: [['clinics', 'Clinics'], ['pharmacies', 'Pharmacies'], ['wellness', 'Wellness']],
+      learn: [['schools', 'Schools'], ['universities', 'Universities'], ['training', 'Training']],
+      shop: [['markets', 'Markets'], ['fashion', 'Fashion'], ['groceries', 'Groceries']],
+      explore: [['parks', 'Parks'], ['galleries', 'Galleries'], ['landmarks', 'Landmarks']],
+      'get-around': [['bus', 'Bus'], ['taxi', 'Taxi'], ['bike', 'Bike']],
+      more: [['community-centres', 'Community centres'], ['venues', 'Venues'], ['services', 'Services']],
+    };
+    for (const [rootSlug, subcategoryRows] of Object.entries(subcategoriesByRoot)) {
+      const root = await collections.categories.findOne({ slug: rootSlug });
+      if (!root) continue;
+      for (const [slug, name] of subcategoryRows) {
+        await collections.categories.updateOne(
+          { slug },
+          { $set: { name, parentId: root._id.toHexString(), iconKey: 'Ellipsis', themeKey: root.themeKey, sortOrder: 10, isActive: true }, $setOnInsert: { createdAt: new Date() } },
+          { upsert: true },
+        );
+      }
+    }
+
+    const launchPlaces = [
+      ['Eat & drink', 'cafes', 'Chez Inzo', 'A relaxed Kigali cafe known for local coffee and quiet garden seating.', 'KG 7 Avenue', 'Nyarugenge', 'RW', -1.9498, 30.0619],
+      ['Eat & drink', 'restaurants', 'Heaven Restaurant Kigali', 'Contemporary Rwandan dining with views over Kigali.', 'KN 29 Street', 'Kacyiru', 'RW', -1.9571, 30.0686],
+      ['Eat & drink', 'bakeries', 'Brioche & Butter', 'Neighborhood bakery offering fresh bread and pastries.', 'KN 5 Road', 'Nyarugenge', 'RW', -1.9441, 30.0619],
+      ['Stay', 'hotels', 'Kigali View Hotel', 'Comfortable city hotel with practical transport links.', 'KN 1 Road', 'Nyarugenge', 'RW', -1.9511, 30.0588],
+      ['Health', 'clinics', 'Kigali Family Clinic', 'Community primary-care clinic for routine appointments.', 'KN 2 Street', 'Kigali', 'RW', -1.9536, 30.0642],
+      ['Learn', 'training', 'Kigali Tech Workshop', 'Hands-on short courses in practical digital skills.', 'KN 8 Road', 'Nyarugenge', 'RW', -1.9475, 30.0595],
+      ['Shop', 'markets', 'Kimironko Market', 'Large local market for produce, crafts and daily goods.', 'KN 100 Street', 'Gasabo', 'RW', -1.9479, 30.1257],
+      ['Explore', 'parks', 'Nyandungu Eco Park', 'Urban wetland park with walking trails and wildlife.', 'KG 35 Avenue', 'Kicukiro', 'RW', -1.9642, 30.1456],
+      ['Explore', 'galleries', 'Inema Arts Gallery', 'Contemporary art exhibitions and community workshops.', 'KN 8 Avenue', 'Kacyiru', 'RW', -1.9399, 30.0884],
+      ['Get around', 'bus', 'Kigali Central Bus Terminal', 'Main public-transport terminal for city and regional routes.', 'KN 1 Street', 'Nyarugenge', 'RW', -1.9448, 30.0574],
+      ['More places', 'community-centres', 'Kigali Community Library', 'Public library and learning space with community events.', 'KN 6 Avenue', 'Nyarugenge', 'RW', -1.9412, 30.0851],
+    ];
+    for (const [rootName, subSlug, placeName, description, addressLine1, locality, countryCode, latitude, longitude] of launchPlaces) {
+      const root = await collections.categories.findOne({ name: rootName });
+      const sub = await collections.categories.findOne({ slug: subSlug });
+      if (!root) continue;
+      const slug = placeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      const existing = await collections.places.findOne({ slug });
+      if (existing) continue;
+      const placeId = new ObjectId();
+      await collections.places.insertOne({
+        _id: placeId,
+        slug,
+        name: placeName,
+        alternateNames: [],
+        categoryId: root._id.toHexString(),
+        subcategoryId: sub?._id.toHexString() || null,
+        description,
+        status: 'published',
+        verificationStatus: 'unverified',
+        dataSource: 'launch_seed',
+        features: [],
+        operatingStatus: 'unknown',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await collections.addresses.insertOne({
+        placeId: placeId.toHexString(),
+        addressLine1,
+        locality,
+        district: locality,
+        region: '',
+        countryCode,
+        countryName: 'Rwanda',
+        latitude,
+        longitude,
+      });
+    }
   }
 }
 
 await seedMinimumData();
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', database: databaseName, mongo: 'connected', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    database: databaseName,
+    mongo: usingMockDb ? 'mock' : 'connected',
+    googleOAuthEnabled: isGoogleOAuthConfigured(),
+    googleAuthMode: googleAuthMode(),
+    emailDeliveryEnabled: isEmailConfigured(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/auth/config', (_req, res) => {
+  res.json({
+    googleOAuthEnabled: isGoogleOAuthConfigured(),
+    googleAuthMode: googleAuthMode(),
+    emailDeliveryEnabled: isEmailConfigured(),
+  });
+});
+
+async function findOrCreateGoogleAccount({ googleSub, email, name = '' }) {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  let user = await collections.users.findOne({ $or: [{ googleSub }, { email: normalizedEmail }] });
+  const confirmedAt = user?.emailConfirmedAt || new Date();
+  if (!user) {
+    const id = randomUUID();
+    await collections.users.insertOne({
+      _id: id,
+      email: normalizedEmail,
+      passwordHash: null,
+      googleSub,
+      emailConfirmedAt: confirmedAt,
+      createdAt: new Date(),
+    });
+    const baseHandle = (name || normalizedEmail.split('@')[0]).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || 'member';
+    await collections.profiles.insertOne({
+      _id: id,
+      handle: `${baseHandle}-${randomUUID().slice(0, 6)}`,
+      displayName: String(name || normalizedEmail.split('@')[0]).slice(0, 80),
+      isPublic: true,
+      createdAt: new Date(),
+    });
+    await collections.roles.insertOne({ userId: id, role: 'registered_user', createdAt: new Date() });
+    user = { _id: id, email: normalizedEmail, emailConfirmedAt: confirmedAt };
+  } else {
+    const updates = {};
+    if (!user.googleSub && googleSub) updates.googleSub = googleSub;
+    if (!user.emailConfirmedAt) updates.emailConfirmedAt = confirmedAt;
+    if (Object.keys(updates).length) {
+      await collections.users.updateOne({ _id: user._id }, { $set: updates });
+    }
+    if (!await collections.roles.findOne({ userId: user._id })) {
+      await collections.roles.insertOne({ userId: user._id, role: 'registered_user', createdAt: new Date() });
+    }
+  }
+  return {
+    id: user._id,
+    email: user.email || normalizedEmail,
+    emailConfirmedAt: user.emailConfirmedAt || confirmedAt,
+  };
+}
+
+app.post('/api/auth/firebase', async (req, res) => {
+  if (!isFirebaseGoogleConfigured()) {
+    return res.status(503).json({
+      error: 'provider_not_enabled',
+      message: 'Google sign-in is not configured on this server.',
+    });
+  }
+  try {
+    const verified = await verifyFirebaseIdToken(req.body?.idToken);
+    const account = await findOrCreateGoogleAccount({
+      googleSub: verified.sub,
+      email: verified.email,
+      name: verified.name,
+    });
+    const sessionToken = jwt.sign({ id: account.id, email: account.email }, jwtSecret, { expiresIn: '7d' });
+    res.cookie(SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+    return res.json({
+      session: {
+        access_token: sessionToken,
+        user: {
+          id: account.id,
+          email: account.email,
+          email_confirmed_at: account.emailConfirmedAt,
+          confirmed_at: account.emailConfirmedAt,
+        },
+      },
+    });
+  } catch (error) {
+    return res.status(401).json({
+      error: 'invalid_google_token',
+      message: error?.message || 'Google sign-in could not be verified.',
+    });
+  }
+});
+
+app.get(['/api/auth/google/url', '/api/auth/url'], (req, res) => {
+  if (!hasDirectGoogleOAuth()) {
+    return res.status(503).json({
+      error: 'provider_not_enabled',
+      message: 'Direct Google OAuth is not configured on this server. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
+    });
+  }
+  const returnTo = sanitizeSafeRedirect(req.query.next, '/');
+  const { state, nonce, codeChallenge } = createOAuthState(returnTo);
+  res.cookie(STATE_COOKIE_NAME, nonce, stateCookieOptions(req, 10 * 60 * 1000));
+  const params = new URLSearchParams({
+    client_id: process.env.GOOGLE_CLIENT_ID.trim(),
+    redirect_uri: getRedirectUri('/auth/callback'),
+    response_type: 'code',
+    scope: 'openid email profile',
+    state,
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+    access_type: 'online',
+    prompt: 'select_account',
+  });
+  return res.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` });
+});
+
+app.get(['/auth/callback', '/auth/callback/'], async (req, res, next) => {
+  if (req.query.code === undefined && req.query.state === undefined) {
+    return next();
+  }
+  res.clearCookie(STATE_COOKIE_NAME, stateCookieOptions(req));
+
+  if (req.query.error) {
+    return res.status(400).send(renderOAuthCallbackHtml(false, String(req.query.error_description || req.query.error)));
+  }
+
+  const entry = consumeOAuthState(String(req.query.state || ''), req.cookies?.[STATE_COOKIE_NAME]);
+  if (!entry) {
+    return res.status(400).send(renderOAuthCallbackHtml(false, 'Sign-in verification expired or was invalid. Please try again.'));
+  }
+  if (!hasDirectGoogleOAuth()) {
+    return res.status(503).send(renderOAuthCallbackHtml(false, 'Google sign-in is not configured on this server.'));
+  }
+
+  try {
+    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: String(req.query.code || ''),
+        client_id: process.env.GOOGLE_CLIENT_ID.trim(),
+        client_secret: process.env.GOOGLE_CLIENT_SECRET.trim(),
+        redirect_uri: getRedirectUri('/auth/callback'),
+        grant_type: 'authorization_code',
+        code_verifier: entry.codeVerifier,
+      }),
+    });
+    const tokenData = await tokenResponse.json();
+    if (!tokenResponse.ok || !tokenData.access_token) {
+      return res.status(400).send(renderOAuthCallbackHtml(false, tokenData.error_description || 'Google sign-in could not be completed.'));
+    }
+
+    const userResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: `Bearer ${tokenData.access_token}` },
+    });
+    const googleUser = await userResponse.json();
+    if (!userResponse.ok || !googleUser?.email) {
+      return res.status(400).send(renderOAuthCallbackHtml(false, 'Google did not provide an email address for your account.'));
+    }
+    if (googleUser.email_verified === false) {
+      return res.status(403).send(renderOAuthCallbackHtml(false, 'Verify your email with Google before signing in.'));
+    }
+
+    const account = await findOrCreateGoogleAccount({
+      googleSub: googleUser.sub,
+      email: googleUser.email,
+      name: googleUser.name,
+    });
+
+    const sessionToken = jwt.sign({ id: account.id, email: account.email }, jwtSecret, { expiresIn: '7d' });
+    res.cookie(SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+    return res.send(renderOAuthCallbackHtml(true, '', entry.returnTo));
+  } catch (error) {
+    console.error('[LENS] Google OAuth callback error:', error);
+    return res.status(500).send(renderOAuthCallbackHtml(false, 'Google sign-in encountered a server error.'));
+  }
 });
 
 app.post('/api/auth/signup', async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const displayName = String(req.body.displayName || '').trim();
+  const nextPath = sanitizeSafeRedirect(req.body.next || '/');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Enter a valid email address.' });
   if (password.length < 12) return res.status(400).json({ message: 'Choose a password with at least 12 characters.' });
-  if (await collections.users.findOne({ email })) return res.status(409).json({ message: 'An account may already use that email.' });
+  if (await collections.users.findOne({ email })) return res.status(409).json({ error: 'user_already_exists', message: 'An account may already use that email.' });
+
   const passwordHash = await bcrypt.hash(password, 12);
   const id = randomUUID();
+  const smtpReady = isEmailConfigured();
+  const autoVerify = process.env.LOCAL_AUTO_VERIFY === 'true' || (!smtpReady && usingMockDb && process.env.LOCAL_AUTO_VERIFY !== 'false');
+  const confirmedAt = autoVerify ? new Date() : null;
+
   await collections.users.insertOne({
     _id: id,
     email,
     passwordHash,
-    emailConfirmedAt: process.env.LOCAL_AUTO_VERIFY === 'true' ? new Date() : null,
+    emailConfirmedAt: confirmedAt,
     createdAt: new Date(),
   });
   await collections.profiles.insertOne({
@@ -355,21 +863,29 @@ app.post('/api/auth/signup', async (req, res) => {
     createdAt: new Date(),
   });
   await collections.roles.insertOne({ userId: id, role: 'registered_user', createdAt: new Date() });
+
+  if (!confirmedAt && smtpReady) {
+    try {
+      await sendSignupVerificationEmail({ userId: id, email, displayName, nextPath });
+    } catch (mailError) {
+      console.error('[LENS] Verification email send failed:', mailError);
+      return res.status(503).json({
+        error: 'email_delivery_failed',
+        message: 'Account was created, but verification email could not be delivered. Check SMTP configuration and try resending.',
+      });
+    }
+  }
+
   const session = jwt.sign({ id, email }, jwtSecret, { expiresIn: '7d' });
-  res.cookie('lens_session', session, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
-  res.status(201).json({
+  res.cookie(SESSION_COOKIE_NAME, session, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+  return res.status(201).json({
     session: {
       access_token: session,
       user: {
         id,
         email,
-        email_confirmed_at: process.env.LOCAL_AUTO_VERIFY === 'true' ? new Date() : null,
-        confirmed_at: process.env.LOCAL_AUTO_VERIFY === 'true' ? new Date() : null,
+        email_confirmed_at: confirmedAt,
+        confirmed_at: confirmedAt,
       },
     },
   });
@@ -379,16 +895,11 @@ app.post('/api/auth/signin', async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const user = await collections.users.findOne({ email });
-  if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
-    return res.status(401).json({ message: 'That email and password combination was not recognized.' });
+  if (!user || !user.passwordHash || !(await bcrypt.compare(password, user.passwordHash))) {
+    return res.status(401).json({ error: 'invalid_credentials', message: 'That email and password combination was not recognized.' });
   }
   const session = jwt.sign({ id: user._id, email }, jwtSecret, { expiresIn: '7d' });
-  res.cookie('lens_session', session, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+  res.cookie(SESSION_COOKIE_NAME, session, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
   return res.json({
     session: {
       access_token: session,
@@ -405,7 +916,7 @@ app.get('/api/auth/session', async (req, res) => {
     { projection: { email: 1, emailConfirmedAt: 1 } },
   );
   if (!user) {
-    res.clearCookie('lens_session');
+    res.clearCookie(SESSION_COOKIE_NAME, sessionCookieOptions(req));
     return res.json({ session: null });
   }
   const confirmedAt = user.emailConfirmedAt || null;
@@ -417,21 +928,159 @@ app.get('/api/auth/session', async (req, res) => {
   });
 });
 
-app.post('/api/auth/signout', (_req, res) => {
-  res.clearCookie('lens_session');
+app.post('/api/auth/signout', (req, res) => {
+  res.clearCookie(SESSION_COOKIE_NAME, sessionCookieOptions(req));
   res.json({ success: true });
 });
 
-app.post('/api/auth/password-reset', (_req, res) => {
-  return res.status(503).json({ message: 'Email delivery is not configured for the Mongo API. Configure an email provider to use verification and password recovery.' });
+app.post('/api/auth/resend-verification', async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (!email) return res.status(400).json({ message: 'Provide an email address.' });
+  if (!isEmailConfigured()) {
+    return res.status(503).json({
+      error: 'email_not_configured',
+      message: 'SMTP email delivery is not configured yet. Configure SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.',
+    });
+  }
+  const user = await collections.users.findOne({ email });
+  if (user && !user.emailConfirmedAt) {
+    const profile = await collections.profiles.findOne({ _id: user._id });
+    try {
+      await sendSignupVerificationEmail({
+        userId: user._id,
+        email,
+        displayName: profile?.displayName || '',
+        nextPath: sanitizeSafeRedirect(req.body.next || '/'),
+      });
+    } catch (mailError) {
+      console.error('[LENS] Resend verification failed:', mailError);
+      return res.status(503).json({ message: 'Verification email could not be delivered right now.' });
+    }
+  }
+  return res.json({ success: true });
+});
+
+app.post('/api/auth/verify-email', async (req, res) => {
+  const rawToken = String(req.body.token || '');
+  const type = req.body.type === 'email_change' ? 'email_change' : 'signup';
+  const record = await consumeAuthToken(rawToken, type);
+  if (!record) {
+    return res.status(400).json({ error: 'invalid_token', message: 'This verification link is invalid or has expired.' });
+  }
+  const user = await collections.users.findOne({ _id: record.userId });
+  if (!user) return res.status(404).json({ message: 'Account not found.' });
+
+  const now = new Date();
+  const nextEmail = type === 'email_change' && record.email ? record.email : user.email;
+  await collections.users.updateOne({ _id: user._id }, { $set: { email: nextEmail, emailConfirmedAt: now } });
+  const session = jwt.sign({ id: user._id, email: nextEmail }, jwtSecret, { expiresIn: '7d' });
+  res.cookie(SESSION_COOKIE_NAME, session, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+  return res.json({
+    session: {
+      access_token: session,
+      user: { id: user._id, email: nextEmail, email_confirmed_at: now, confirmed_at: now },
+    },
+  });
+});
+
+app.post('/api/auth/password-reset', async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Enter a valid email address.' });
+  if (!isEmailConfigured()) {
+    return res.status(503).json({
+      error: 'email_not_configured',
+      message: 'SMTP email delivery is not configured yet. Configure SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.',
+    });
+  }
+  const user = await collections.users.findOne({ email });
+  if (user) {
+    const rawToken = await createAuthToken({
+      userId: user._id,
+      type: 'recovery',
+      email,
+      ttlMs: 30 * 60 * 1000,
+    });
+    const resetUrl = `${getAppUrl()}/auth/callback?type=recovery&token=${encodeURIComponent(rawToken)}&next=${encodeURIComponent('/reset-password')}`;
+    try {
+      await sendMail({ to: email, ...passwordResetEmailTemplate({ resetUrl }) });
+    } catch (mailError) {
+      console.error('[LENS] Password reset email failed:', mailError);
+      return res.status(503).json({ message: 'Recovery email could not be sent. Please check your SMTP settings.' });
+    }
+  }
+  return res.json({ success: true });
+});
+
+app.post('/api/auth/verify-recovery', async (req, res) => {
+  const record = await consumeAuthToken(req.body.token, 'recovery');
+  if (!record) {
+    return res.status(400).json({ error: 'invalid_token', message: 'This password recovery link is invalid or has expired.' });
+  }
+  const user = await collections.users.findOne({ _id: record.userId });
+  if (!user) return res.status(404).json({ message: 'Account not found.' });
+  const recoveryToken = jwt.sign({ id: user._id, email: user.email, recovery: true }, jwtSecret, { expiresIn: '30m' });
+  res.cookie(SESSION_COOKIE_NAME, recoveryToken, sessionCookieOptions(req, 30 * 60 * 1000));
+  return res.json({
+    session: {
+      access_token: recoveryToken,
+      user: {
+        id: user._id,
+        email: user.email,
+        email_confirmed_at: user.emailConfirmedAt || null,
+        confirmed_at: user.emailConfirmedAt || null,
+      },
+    },
+  });
+});
+
+app.post('/api/auth/reauthenticate', requireAuth, async (req, res) => {
+  if (!isEmailConfigured()) {
+    return res.status(503).json({
+      error: 'email_not_configured',
+      message: 'SMTP email delivery is required to send your one-time security code. Configure SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.',
+    });
+  }
+  const user = await collections.users.findOne({ _id: req.authUser.id });
+  if (!user) return res.status(404).json({ message: 'Account not found.' });
+  const code = await createAuthToken({
+    userId: user._id,
+    type: 'reauth',
+    email: user.email,
+    ttlMs: 10 * 60 * 1000,
+    numericCode: true,
+  });
+  try {
+    await sendMail({ to: user.email, ...reauthCodeEmailTemplate({ code }) });
+  } catch (mailError) {
+    console.error('[LENS] Reauthentication email failed:', mailError);
+    return res.status(503).json({ message: 'Security code email could not be sent.' });
+  }
+  return res.json({ success: true });
 });
 
 app.post('/api/auth/update-password', requireAuth, async (req, res) => {
   const password = String(req.body.password || '');
   if (password.length < 12) return res.status(400).json({ message: 'Choose a password with at least 12 characters.' });
+
+  const user = await collections.users.findOne({ _id: req.authUser.id });
+  if (!user) return res.status(404).json({ message: 'Account not found.' });
+
+  if (!req.authUser.recovery) {
+    const nonce = String(req.body.nonce || '').trim();
+    const record = await consumeAuthToken(nonce, 'reauth');
+    if (!record || record.userId !== user._id) {
+      return res.status(403).json({ message: 'Enter a valid one-time security code from your email.' });
+    }
+  }
+  if (user.passwordHash && await bcrypt.compare(password, user.passwordHash)) {
+    return res.status(400).json({ message: 'Your old password cannot be reused.' });
+  }
+
   const passwordHash = await bcrypt.hash(password, 12);
-  await collections.users.updateOne({ _id: req.authUser.id }, { $set: { passwordHash, passwordUpdatedAt: new Date() } });
-  res.json({ success: true });
+  await collections.users.updateOne({ _id: user._id }, { $set: { passwordHash, passwordUpdatedAt: new Date() } });
+  const sessionToken = jwt.sign({ id: user._id, email: user.email }, jwtSecret, { expiresIn: '7d' });
+  res.cookie(SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+  return res.json({ success: true });
 });
 
 app.post('/api/auth/update-email', requireAuth, async (req, res) => {
@@ -440,9 +1089,35 @@ app.post('/api/auth/update-email', requireAuth, async (req, res) => {
   if (await collections.users.findOne({ email, _id: { $ne: req.authUser.id } })) {
     return res.status(409).json({ message: 'An account already uses that email.' });
   }
-  await collections.users.updateOne({ _id: req.authUser.id }, { $set: { email, emailConfirmedAt: new Date() } });
-  await collections.profiles.updateOne({ _id: req.authUser.id }, { $set: { email } });
-  res.json({ success: true });
+
+  if (isEmailConfigured()) {
+    const rawToken = await createAuthToken({
+      userId: req.authUser.id,
+      type: 'email_change',
+      email,
+      ttlMs: 24 * 60 * 60 * 1000,
+    });
+    const verifyUrl = `${getAppUrl()}/auth/callback?type=email_change&token=${encodeURIComponent(rawToken)}&next=${encodeURIComponent('/settings')}`;
+    try {
+      await sendMail({ to: email, ...verificationEmailTemplate({ displayName: '', verifyUrl }) });
+    } catch (mailError) {
+      console.error('[LENS] Email change verification failed:', mailError);
+      return res.status(503).json({ message: 'Confirmation email could not be sent to the new address.' });
+    }
+    return res.json({ success: true, pendingVerification: true });
+  }
+
+  if (process.env.LOCAL_AUTO_VERIFY === 'true' || usingMockDb || !isProduction) {
+    await collections.users.updateOne({ _id: req.authUser.id }, { $set: { email, emailConfirmedAt: new Date() } });
+    const sessionToken = jwt.sign({ id: req.authUser.id, email }, jwtSecret, { expiresIn: '7d' });
+    res.cookie(SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+    return res.json({ success: true, pendingVerification: false });
+  }
+
+  return res.status(503).json({
+    error: 'email_not_configured',
+    message: 'SMTP email delivery is required before changing account email addresses.',
+  });
 });
 
 app.post('/api/account/delete', requireAuth, async (req, res) => {
@@ -451,18 +1126,21 @@ app.post('/api/account/delete', requireAuth, async (req, res) => {
   }
   const userId = req.authUser.id;
   await collections.profiles.deleteOne({ _id: userId });
+  await collections.profileLocations.deleteMany({ userId });
+  await collections.profileFollows.deleteMany({ $or: [{ followerId: userId }, { followedId: userId }] });
   await collections.saved.deleteMany({ userId });
   await collections.collections.deleteMany({ userId });
   await collections.collectionItems.deleteMany({ userId });
   await collections.notificationPreferences.deleteMany({ userId });
   await collections.notifications.deleteMany({ userId });
-  await db.collection('profile_locations').deleteMany({ userId });
   await collections.comments.updateMany({ authorId: userId }, { $set: { authorId: null } });
   await collections.reviews.updateMany({ authorId: userId }, { $set: { authorId: null, profileDetachedAt: new Date() } });
-  await db.collection('review_votes').deleteMany({ userId });
+  await collections.reviewVotes.deleteMany({ userId });
   await collections.reports.deleteMany({ reporterId: userId });
+  await collections.authTokens.deleteMany({ userId });
+  await collections.roles.deleteMany({ userId });
   await collections.users.deleteOne({ _id: userId });
-  res.clearCookie('lens_session');
+  res.clearCookie(SESSION_COOKIE_NAME, sessionCookieOptions(req));
   res.json({ success: true });
 });
 
@@ -549,11 +1227,12 @@ app.post('/api/search', async (req, res) => {
 app.get('/api/suggestions', async (req, res) => {
   const query = String(req.query.q || '').trim();
   if (query.length < 2) return res.json([]);
+  const safePattern = escapeRegex(query);
   const rows = await collections.places.find({
     status: 'published',
     $or: [
-      { name: { $regex: query, $options: 'i' } },
-      { alternateNames: { $elemMatch: { $regex: query, $options: 'i' } } },
+      { name: { $regex: safePattern, $options: 'i' } },
+      { alternateNames: { $elemMatch: { $regex: safePattern, $options: 'i' } } },
     ],
   }).limit(6).toArray();
   res.json(await Promise.all(rows.map(publicPlace)));
@@ -649,15 +1328,26 @@ app.post('/api/reviews', requireAuth, async (req, res) => {
 
 app.post('/api/reports', requireAuth, async (req, res) => {
   const reportId = randomUUID();
+  const createdAt = new Date();
   await collections.reports.insertOne({
     _id: reportId,
     reporterId: req.authUser.id,
     reviewId: req.body.reviewId || null,
     placeId: req.body.placeId || null,
+    commentId: req.body.commentId || null,
     reason: req.body.reason,
     details: req.body.details || '',
+    evidenceUrl: req.body.evidenceUrl || null,
     status: 'open',
-    createdAt: new Date(),
+    createdAt,
+  });
+  await collections.moderationCases.insertOne({
+    _id: randomUUID(),
+    reportId,
+    status: 'open',
+    resolution: null,
+    createdAt,
+    updatedAt: createdAt,
   });
   res.status(201).json({ id: reportId });
 });
@@ -815,15 +1505,24 @@ app.post('/api/rpc/:name', async (req, res) => {
   if (name === 'update_community_guidelines') {
     const role = await roleForUser(req.authUser.id);
     if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
-    const body = String(req.body.guideline_body || '').trim();
-    const reason = String(req.body.change_reason || '').trim();
+    const body = String(req.body.guidelines_body ?? req.body.guideline_body ?? '').trim();
+    const reason = String(req.body.action_reason ?? req.body.change_reason ?? '').trim();
     if (body.length < 20 || reason.length < 10) return res.status(400).json({ message: 'Provide guideline text and a reason of at least 10 characters.' });
     const current = await collections.guidelines.findOne({ status: 'published' }, { sort: { version: -1 } });
     const version = (current?.version || 0) + 1;
     await collections.guidelines.updateMany({ status: 'published' }, { $set: { status: 'archived' } });
     await collections.guidelines.insertOne({ _id: String(version), body, version, status: 'published', changedBy: req.authUser.id, reason, createdAt: new Date(), updatedAt: new Date() });
     await collections.guidelineHistory.insertOne({ _id: randomUUID(), version, changedBy: req.authUser.id, reason, createdAt: new Date() });
-    return res.json(true);
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: 'community_guidelines_updated',
+      entityType: 'community_guidelines',
+      entityId: String(version),
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(version);
   }
   if (name === 'get_admin_dashboard_metrics') {
     const role = await roleForUser(req.authUser.id);
@@ -838,13 +1537,353 @@ app.post('/api/rpc/:name', async (req, res) => {
       new_accounts_30d: await collections.users.countDocuments({ createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }),
       active_contributors_30d: await collections.reviews.distinct('authorId', { createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }).then((ids) => ids.length),
       reviews_submitted_30d: await collections.reviews.countDocuments({ createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }),
-      reports_awaiting_review: await collections.reports.countDocuments({ status: 'open' }),
+      reports_awaiting_review: await collections.moderationCases.countDocuments({ status: { $in: ['open', 'in_review', 'awaiting_information'] } }),
       suspicious_activity_alerts: await collections.reports.countDocuments({ reason: { $in: ['fake_or_suspicious', 'misleading_photograph', 'impersonation'] }, status: 'open' }),
       median_moderation_response_hours: null,
     });
   }
+  if (name === 'set_platform_setting') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const settingKey = String(req.body.setting_key || '').trim();
+    const reason = String(req.body.action_reason || '').trim();
+    if (!settingKey || reason.length < 10) {
+      return res.status(400).json({ message: 'Provide a setting key and reason of at least 10 characters.' });
+    }
+    const existing = await collections.platformSettings.findOne({ settingKey });
+    if (!existing) return res.status(404).json({ message: 'Platform setting not found.' });
+    const val = sanitizePlainValue(req.body.setting_value);
+    await collections.platformSettings.updateOne(
+      { _id: existing._id },
+      { $set: { settingValue: val, updatedAt: new Date(), updatedBy: req.authUser.id } },
+    );
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: 'platform_setting_updated',
+      entityType: 'platform_settings',
+      entityId: settingKey,
+      changedFields: ['setting_value'],
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(true);
+  }
+  if (name === 'set_place_status') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const placeId = toObjectId(req.body.target_place_id) || req.body.target_place_id;
+    const status = String(req.body.target_status || '').trim();
+    const reason = String(req.body.action_reason || '').trim();
+    if (!['draft', 'published', 'suspended', 'archived'].includes(status) || reason.length < 10) {
+      return res.status(400).json({ message: 'Provide a valid place status and reason of at least 10 characters.' });
+    }
+    const result = await collections.places.updateOne({ _id: placeId }, { $set: { status, updatedAt: new Date() } });
+    if (!result.matchedCount) return res.status(404).json({ message: 'Place not found.' });
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: 'place_status_updated',
+      entityType: 'places',
+      entityId: String(req.body.target_place_id),
+      changedFields: ['status'],
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(true);
+  }
+  if (name === 'set_user_role_with_reason') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const targetUserId = String(req.body.target_user_id || '');
+    const targetRole = String(req.body.target_role || '');
+    const enableRole = Boolean(req.body.enable_role);
+    const reason = String(req.body.action_reason || '').trim();
+    if (!['moderator', 'administrator'].includes(targetRole) || reason.length < 10) {
+      return res.status(400).json({ message: 'Choose a valid staff role and provide a reason of at least 10 characters.' });
+    }
+    if (targetUserId === req.authUser.id && targetRole === 'administrator' && !enableRole) {
+      return res.status(400).json({ message: 'You cannot remove your own administrator role.' });
+    }
+    if (enableRole) {
+      await collections.roles.updateOne(
+        { userId: targetUserId, role: targetRole },
+        { $setOnInsert: { userId: targetUserId, role: targetRole, createdAt: new Date() } },
+        { upsert: true },
+      );
+    } else {
+      await collections.roles.deleteOne({ userId: targetUserId, role: targetRole });
+    }
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: enableRole ? 'role_granted' : 'role_removed',
+      entityType: 'user_roles',
+      entityId: `${targetUserId}:${targetRole}`,
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(true);
+  }
+  if (name === 'create_place_category') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const categoryName = String(req.body.category_name || '').trim();
+    const categorySlug = String(req.body.category_slug || '').trim().toLowerCase();
+    const parentId = req.body.category_parent_id ? String(req.body.category_parent_id) : null;
+    const reason = String(req.body.action_reason || '').trim();
+    if (categoryName.length < 2 || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(categorySlug) || reason.length < 10) {
+      return res.status(400).json({ message: 'Provide a valid category name, URL slug, and reason of at least 10 characters.' });
+    }
+    if (await collections.categories.findOne({ slug: categorySlug })) {
+      return res.status(409).json({ message: 'A category with that URL key already exists.' });
+    }
+    const inserted = await collections.categories.insertOne({
+      slug: categorySlug,
+      name: categoryName,
+      parentId,
+      iconKey: 'Ellipsis',
+      themeKey: 'blue',
+      sortOrder: 50,
+      isActive: true,
+      createdAt: new Date(),
+    });
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: 'category_created',
+      entityType: 'place_categories',
+      entityId: normalizeId(inserted.insertedId),
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(normalizeId(inserted.insertedId));
+  }
+  if (name === 'set_place_category_active') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const categoryId = toObjectId(req.body.target_category_id) || req.body.target_category_id;
+    const active = Boolean(req.body.active);
+    const reason = String(req.body.action_reason || '').trim();
+    if (reason.length < 10) return res.status(400).json({ message: 'Provide a reason of at least 10 characters.' });
+    await collections.categories.updateOne({ _id: categoryId }, { $set: { isActive: active, updatedAt: new Date() } });
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: active ? 'category_activated' : 'category_deactivated',
+      entityType: 'place_categories',
+      entityId: String(req.body.target_category_id),
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(true);
+  }
+  if (name === 'create_rating_criterion') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const categoryId = String(req.body.target_category_id || '').trim() || null;
+    const label = String(req.body.criterion_label || '').trim();
+    const slug = String(req.body.criterion_slug || '').trim().toLowerCase();
+    const reason = String(req.body.action_reason || '').trim();
+    if (label.length < 2 || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug) || slug === 'overall' || reason.length < 10) {
+      return res.status(400).json({ message: 'Provide a valid criterion label, URL slug, and reason of at least 10 characters.' });
+    }
+    const id = randomUUID();
+    await collections.ratingCriteria.insertOne({
+      _id: id,
+      categoryId,
+      label,
+      slug,
+      sortOrder: 20,
+      isActive: true,
+      createdAt: new Date(),
+    });
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: 'rating_criterion_created',
+      entityType: 'rating_criteria',
+      entityId: id,
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(id);
+  }
+  if (name === 'set_rating_criterion_active') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const criterionId = String(req.body.target_criterion_id || '');
+    const active = Boolean(req.body.active);
+    const reason = String(req.body.action_reason || '').trim();
+    if (reason.length < 10) return res.status(400).json({ message: 'Provide a reason of at least 10 characters.' });
+    await collections.ratingCriteria.updateOne({ _id: criterionId }, { $set: { isActive: active, updatedAt: new Date() } });
+    await collections.audit.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      action: active ? 'rating_criterion_activated' : 'rating_criterion_deactivated',
+      entityType: 'rating_criteria',
+      entityId: criterionId,
+      reason,
+      createdAt: new Date(),
+    });
+    return res.json(true);
+  }
+  if (name === 'decide_moderation_case') {
+    const role = await roleForUser(req.authUser.id);
+    if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+    const caseId = String(req.body.target_case_id || '');
+    const decision = String(req.body.decision || '');
+    const reason = String(req.body.decision_reason || '').trim();
+    if (!['resolve', 'dismiss', 'request_information'].includes(decision) || reason.length < 10) {
+      return res.status(400).json({ message: 'Choose a valid case decision and provide a reason of at least 10 characters.' });
+    }
+    const modCase = await collections.moderationCases.findOne({ _id: caseId });
+    if (!modCase) return res.status(404).json({ message: 'Moderation case not found.' });
+    const nextStatus = decision === 'request_information' ? 'awaiting_information' : decision === 'resolve' ? 'resolved' : 'dismissed';
+    const now = new Date();
+    await collections.moderationCases.updateOne({ _id: caseId }, {
+      $set: { status: nextStatus, resolution: reason, decidedBy: req.authUser.id, updatedAt: now },
+    });
+    if (decision === 'request_information') {
+      await collections.reports.updateOne({ _id: modCase.reportId }, { $set: { requestedInformation: reason, status: 'awaiting_information' } });
+    } else {
+      await collections.reports.updateOne({ _id: modCase.reportId }, { $set: { status: nextStatus, resolvedAt: now } });
+    }
+    await collections.moderationActions.insertOne({
+      _id: randomUUID(),
+      actorId: req.authUser.id,
+      subjectUserId: null,
+      action: `case_${decision}`,
+      targetType: 'moderation_case',
+      targetId: caseId,
+      reason,
+      createdAt: now,
+    });
+    return res.json({ status: nextStatus });
+  }
+  if (name === 'issue_account_action') {
+    const role = await roleForUser(req.authUser.id);
+    if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+    const targetUserId = String(req.body.target_user_id || '');
+    const actionType = String(req.body.action_type || '');
+    const reason = String(req.body.action_reason || '').trim();
+    const hours = req.body.restriction_hours ?? null;
+    if (!['warn_user', 'restrict_user'].includes(actionType) || reason.length < 10) {
+      return res.status(400).json({ message: 'Choose a valid action and provide a reason of at least 10 characters.' });
+    }
+    const actionId = randomUUID();
+    const now = new Date();
+    await collections.moderationActions.insertOne({
+      _id: actionId,
+      actorId: req.authUser.id,
+      subjectUserId: targetUserId,
+      action: actionType,
+      targetType: 'user',
+      targetId: targetUserId,
+      restrictionHours: hours,
+      expiresAt: hours ? new Date(Date.now() + Number(hours) * 3600 * 1000) : null,
+      reason,
+      createdAt: now,
+    });
+    await collections.notifications.insertOne({
+      _id: randomUUID(),
+      userId: targetUserId,
+      kind: 'moderation_action',
+      title: actionType === 'warn_user' ? 'Account policy warning' : 'Account restriction notice',
+      body: reason,
+      targetPath: '/appeals',
+      readAt: null,
+      createdAt: now,
+    });
+    return res.json({ id: actionId });
+  }
+  if (name === 'get_own_appealable_actions') {
+    const actions = await collections.moderationActions.find({
+      $or: [{ subjectUserId: req.authUser.id }, { targetId: req.authUser.id }],
+    }).sort({ createdAt: -1 }).limit(30).toArray();
+    return res.json(actions.map((item) => ({
+      id: item._id,
+      action: item.action,
+      target_type: item.targetType,
+      target_id: item.targetId,
+      target_label: item.targetType === 'review' ? 'Review decision' : 'Account notice',
+      reason: item.reason,
+      created_at: item.createdAt,
+    })));
+  }
+  if (name === 'get_own_report_followups') {
+    const rows = await collections.reports.find({
+      reporterId: req.authUser.id,
+      status: 'awaiting_information',
+    }).sort({ createdAt: -1 }).toArray();
+    return res.json(rows.map((item) => ({
+      id: item._id,
+      reason: item.reason,
+      details: item.details,
+      requested_information: item.requestedInformation || 'Please provide additional context for this report.',
+      created_at: item.createdAt,
+    })));
+  }
+  if (name === 'submit_moderation_appeal') {
+    const targetActionId = String(req.body.target_action_id || '');
+    const appealReason = String(req.body.appeal_text || '').trim();
+    const evidenceUrl = req.body.evidence_link ? String(req.body.evidence_link).trim() : null;
+    if (!targetActionId || appealReason.length < 20) {
+      return res.status(400).json({ message: 'Provide an explanation of at least 20 characters.' });
+    }
+    const action = await collections.moderationActions.findOne({ _id: targetActionId, subjectUserId: req.authUser.id });
+    if (!action) return res.status(404).json({ message: 'Eligible moderation action not found.' });
+    const id = randomUUID();
+    await collections.moderationAppeals.insertOne({
+      _id: id,
+      actionId: targetActionId,
+      appellantId: req.authUser.id,
+      appealReason,
+      evidenceUrl,
+      status: 'pending',
+      decisionNote: null,
+      decidedAt: null,
+      createdAt: new Date(),
+    });
+    return res.status(201).json(id);
+  }
+  if (name === 'decide_moderation_appeal') {
+    const role = await roleForUser(req.authUser.id);
+    if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+    const appealId = String(req.body.target_appeal_id || '');
+    const decision = String(req.body.decision || '');
+    const reason = String(req.body.decision_reason || '').trim();
+    if (!['accepted', 'rejected'].includes(decision) || reason.length < 10) {
+      return res.status(400).json({ message: 'Choose accepted or rejected and provide a reason of at least 10 characters.' });
+    }
+    const appeal = await collections.moderationAppeals.findOne({ _id: appealId, status: 'pending' });
+    if (!appeal) return res.status(404).json({ message: 'Pending appeal not found.' });
+    const now = new Date();
+    await collections.moderationAppeals.updateOne({ _id: appealId }, {
+      $set: { status: decision, decisionNote: reason, decidedBy: req.authUser.id, decidedAt: now },
+    });
+    if (decision === 'accepted') {
+      const action = await collections.moderationActions.findOne({ _id: appeal.actionId });
+      if (action?.targetType === 'review' && action.targetId) {
+        await collections.reviews.updateOne({ _id: action.targetId }, { $set: { status: 'published', publishedAt: now, updatedAt: now } });
+      }
+    }
+    return res.json({ status: decision });
+  }
+  if (name === 'respond_to_report') {
+    const reportId = String(req.body.target_report_id || '');
+    const responseText = String(req.body.response_text || '').trim();
+    if (responseText.length < 10) return res.status(400).json({ message: 'Provide at least 10 characters of additional information.' });
+    const report = await collections.reports.findOne({ _id: reportId, reporterId: req.authUser.id });
+    if (!report) return res.status(404).json({ message: 'Report not found.' });
+    await collections.reports.updateOne({ _id: reportId }, {
+      $set: { additionalInformation: responseText, status: 'open', updatedAt: new Date() },
+    });
+    await collections.moderationCases.updateOne({ reportId }, { $set: { status: 'in_review', updatedAt: new Date() } });
+    return res.json(true);
+  }
   if (name === 'has_voted_on_review') {
-    const voted = await db.collection('review_votes').findOne({
+    const voted = await collections.reviewVotes.findOne({
       reviewId: req.body.target_review_id,
       userId: req.authUser.id,
     });
@@ -917,6 +1956,7 @@ app.post('/api/rpc/:name', async (req, res) => {
     });
     if (!result.modifiedCount) return res.status(409).json({ message: 'This comment has already been moderated.' });
     await collections.audit.insertOne({
+      _id: randomUUID(),
       actorId: req.authUser.id,
       action: decision === 'publish' ? 'comment_published' : 'comment_removed',
       entityType: 'comments',
@@ -941,41 +1981,93 @@ app.post('/api/rpc/:name', async (req, res) => {
         updatedAt: new Date(),
       },
     });
+    if (req.body.criteria && typeof req.body.criteria === 'object') {
+      await collections.ratings.deleteMany({ reviewId: review._id });
+      const criteriaList = await collections.ratingCriteria.find({}).toArray();
+      const bySlug = new Map(criteriaList.map((item) => [item.slug, item]));
+      for (const [slug, val] of Object.entries(req.body.criteria)) {
+        const crit = bySlug.get(slug);
+        const numericVal = Number(val);
+        if (crit && numericVal >= 1 && numericVal <= 5) {
+          await collections.ratings.insertOne({
+            _id: randomUUID(),
+            reviewId: review._id,
+            placeId: review.placeId,
+            criterionId: crit._id,
+            rating: numericVal,
+            createdAt: new Date(),
+          });
+        }
+      }
+    }
     return res.json(true);
   }
   if (name === 'delete_own_review') {
     const review = await collections.reviews.findOne({ _id: req.body.target_review_id, authorId: req.authUser.id });
     if (!review) return res.status(403).json({ message: 'You can only delete your own review.' });
+    const mediaRows = await collections.reviewMedia.find({ reviewId: review._id }).toArray();
+    const paths = mediaRows.map((item) => item.objectPath);
+    await collections.ratings.deleteMany({ reviewId: review._id });
+    await collections.reviewVotes.deleteMany({ reviewId: review._id });
     await collections.reviews.deleteOne({ _id: review._id });
-    return res.json([]);
+    return res.json(paths);
   }
   if (name === 'get_contributor_stats') {
-    const userId = req.body.target_user_id;
+    const userId = String(req.body.target_user_id || '');
     const profile = await collections.profiles.findOne({ _id: userId });
-    if (!profile?.isPublic) return res.json(null);
-    const reviews = await collections.reviews.find({ authorId: userId, status: 'published' }).toArray();
-    return res.json({
+    if (!profile?.isPublic && req.authUser?.id !== userId) return res.json([]);
+    const [reviews, followersCount, followingCount] = await Promise.all([
+      collections.reviews.find({ authorId: userId, status: 'published' }).toArray(),
+      collections.profileFollows.countDocuments({ followedId: userId }),
+      collections.profileFollows.countDocuments({ followerId: userId }),
+    ]);
+    return res.json([{
       review_count: reviews.length,
       places_reviewed: new Set(reviews.map((review) => review.placeId)).size,
       helpful_contributions: reviews.reduce((total, review) => total + (review.helpfulCount || 0), 0),
-      followers_count: 0,
-      following_count: 0,
-    });
+      followers_count: followersCount,
+      following_count: followingCount,
+    }]);
   }
   if (name === 'get_public_profile_location') {
-    const profile = await collections.profiles.findOne({ _id: req.body.target_user_id });
-    if (!profile?.isPublic || !profile.showLocation) return res.json(null);
+    const userId = String(req.body.target_user_id || '');
+    const profile = await collections.profiles.findOne({ _id: userId });
+    if (!profile?.isPublic && req.authUser?.id !== userId) return res.json(null);
+    const loc = await collections.profileLocations.findOne({ userId });
+    if (loc) return res.json(loc.shareLocation ? (loc.generalLocation || null) : null);
+    if (!profile?.showLocation) return res.json(null);
     return res.json(profile.generalLocation || null);
   }
   if (name === 'update_own_profile_settings') {
+    const displayName = String(req.body.target_display_name ?? req.body.display_name ?? '').trim();
+    const handle = String(req.body.target_handle ?? req.body.handle ?? '').trim().toLowerCase();
+    const bio = String(req.body.target_bio ?? req.body.bio ?? '').trim();
+    const isPublic = Boolean(req.body.target_is_public ?? req.body.is_public);
+    const generalLocation = String(req.body.target_general_location ?? req.body.general_location ?? '').trim();
+    const shareLocation = Boolean(req.body.target_share_location ?? req.body.share_location);
+    if (!displayName || !/^[a-z0-9_-]{3,30}$/.test(handle)) {
+      return res.status(400).json({ message: 'Enter a display name and a 3–30 character handle using letters, numbers, underscores or hyphens.' });
+    }
+    const existingHandle = await collections.profiles.findOne({ handle, _id: { $ne: req.authUser.id } });
+    if (existingHandle) {
+      return res.status(409).json({ message: 'That username handle is already taken.' });
+    }
     await collections.profiles.updateOne({ _id: req.authUser.id }, {
       $set: {
-        displayName: req.body.display_name,
-        handle: req.body.handle,
-        bio: req.body.bio || '',
-        isPublic: Boolean(req.body.is_public),
+        displayName,
+        handle,
+        bio,
+        isPublic,
+        generalLocation,
+        showLocation: shareLocation,
+        updatedAt: new Date(),
       },
     });
+    await collections.profileLocations.updateOne(
+      { userId: req.authUser.id },
+      { $set: { userId: req.authUser.id, generalLocation, shareLocation, updatedAt: new Date() } },
+      { upsert: true },
+    );
     return res.json(true);
   }
   if (name === 'is_place_open') {
@@ -983,7 +2075,6 @@ app.post('/api/rpc/:name', async (req, res) => {
   }
   if (name === 'find_place_duplicates') {
     const nameText = String(req.body.candidate_name || '').trim();
-    const countryCode = String(req.body.candidate_country_code || '').trim().toUpperCase();
     const locality = String(req.body.candidate_locality || '').trim();
     if (nameText.length < 2) return res.json([]);
     const rows = await collections.places.find({ status: 'published' }).limit(200).toArray();
@@ -1134,11 +2225,12 @@ app.post('/api/rpc/:name', async (req, res) => {
   if (name === 'suggest_places') {
     const query = String(req.body.search_query || '').trim();
     if (query.length < 2) return res.json([]);
+    const safePattern = escapeRegex(query);
     const rows = await collections.places.find({
       status: 'published',
       $or: [
-        { name: { $regex: query, $options: 'i' } },
-        { alternateNames: { $elemMatch: { $regex: query, $options: 'i' } } },
+        { name: { $regex: safePattern, $options: 'i' } },
+        { alternateNames: { $elemMatch: { $regex: safePattern, $options: 'i' } } },
       ],
     }).limit(Number(req.body.max_results || 6)).toArray();
     const suggestions = [];
@@ -1240,6 +2332,24 @@ app.post('/api/rpc/:name', async (req, res) => {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
+    if (req.body.criteria && typeof req.body.criteria === 'object') {
+      const criteriaList = await collections.ratingCriteria.find({}).toArray();
+      const bySlug = new Map(criteriaList.map((item) => [item.slug, item]));
+      for (const [slug, val] of Object.entries(req.body.criteria)) {
+        const crit = bySlug.get(slug);
+        const numericVal = Number(val);
+        if (crit && numericVal >= 1 && numericVal <= 5) {
+          await collections.ratings.insertOne({
+            _id: randomUUID(),
+            reviewId,
+            placeId,
+            criterionId: crit._id,
+            rating: numericVal,
+            createdAt: new Date(),
+          });
+        }
+      }
+    }
     return res.status(201).json(reviewId);
   }
   if (name === 'record_review_decision') {
@@ -1252,11 +2362,11 @@ app.post('/api/rpc/:name', async (req, res) => {
       || (decision === 'remove' && !reviewPolicyViolations.has(policyViolation))) {
       return res.status(400).json({ message: 'Choose a valid review decision and provide a reason of at least 10 characters.' });
     }
-    const review = await collections.reviews.findOne({ _id: req.body.target_review_id, status: 'pending' });
-    if (!review) return res.status(404).json({ message: 'Pending review not found.' });
+    const review = await collections.reviews.findOne({ _id: req.body.target_review_id });
+    if (!review) return res.status(404).json({ message: 'Review not found.' });
     const status = decision === 'publish' ? 'published' : 'rejected';
     const reviewedAt = new Date();
-    await collections.reviews.updateOne({ _id: review._id, status: 'pending' }, {
+    await collections.reviews.updateOne({ _id: review._id }, {
       $set: {
         status,
         moderatedBy: req.authUser.id,
@@ -1267,10 +2377,31 @@ app.post('/api/rpc/:name', async (req, res) => {
       },
     });
     await collections.reviewMedia.updateMany(
-      { reviewId: review._id, status: 'pending' },
+      { reviewId: review._id },
       { $set: { status: decision === 'publish' ? 'published' : 'hidden' } },
     );
+    const modActionId = randomUUID();
+    await collections.moderationActions.insertOne({
+      _id: modActionId,
+      actorId: req.authUser.id,
+      subjectUserId: review.authorId,
+      action: decision === 'publish' ? 'review_published' : 'review_removed',
+      targetType: 'review',
+      targetId: String(review._id),
+      reason,
+      createdAt: reviewedAt,
+    });
+    if (decision === 'publish' && review.authorId) {
+      await collections.contributionEvents.insertOne({
+        _id: randomUUID(),
+        userId: review.authorId,
+        placeId: review.placeId,
+        eventType: 'review_published',
+        createdAt: reviewedAt,
+      });
+    }
     await collections.audit.insertOne({
+      _id: randomUUID(),
       actorId: req.authUser.id,
       action: decision === 'publish' ? 'review_published' : 'review_rejected',
       entityType: 'reviews',
@@ -1284,13 +2415,67 @@ app.post('/api/rpc/:name', async (req, res) => {
   if (name === 'decide_listing_submission') {
     const role = await roleForUser(req.authUser.id);
     if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
-    if (req.body.submission_type !== 'place_suggestion') {
-      return res.status(400).json({ message: 'This listing type is not supported by the Mongo moderation backend.' });
-    }
+    const submissionType = req.body.submission_type;
     const decision = req.body.decision;
     const reason = String(req.body.decision_reason || '').trim();
     if (!['accepted', 'rejected'].includes(decision) || reason.length < 10) {
       return res.status(400).json({ message: 'Choose a valid listing decision and provide a reason of at least 10 characters.' });
+    }
+
+    if (submissionType === 'place_correction') {
+      const corrId = String(req.body.submission_id || '');
+      const correction = await collections.correctionRequests.findOne({ _id: corrId, status: 'pending' });
+      if (!correction) return res.status(404).json({ message: 'Pending place correction not found.' });
+      const reviewedAt = new Date();
+      if (decision === 'accepted' && correction.requestedChanges) {
+        const changes = correction.requestedChanges;
+        const placeSet = { updatedAt: reviewedAt };
+        if (changes.name) placeSet.name = String(changes.name);
+        if (changes.description) placeSet.description = String(changes.description);
+        if (changes.website_url) placeSet.websiteUrl = String(changes.website_url);
+        if (changes.operating_status) placeSet.operatingStatus = String(changes.operating_status);
+        if (Array.isArray(changes.features)) placeSet.features = changes.features;
+        await collections.places.updateOne({ _id: toObjectId(correction.placeId) || correction.placeId }, { $set: placeSet });
+        const addrSet = {};
+        if (changes.address_line1) addrSet.addressLine1 = String(changes.address_line1);
+        if (changes.neighbourhood) addrSet.neighbourhood = String(changes.neighbourhood);
+        if (changes.locality) addrSet.locality = String(changes.locality);
+        if (changes.district) addrSet.district = String(changes.district);
+        if (changes.region) addrSet.region = String(changes.region);
+        if (changes.country_name) addrSet.countryName = String(changes.country_name);
+        if (changes.country_code) addrSet.countryCode = String(changes.country_code).toUpperCase();
+        if (changes.latitude != null) addrSet.latitude = Number(changes.latitude);
+        if (changes.longitude != null) addrSet.longitude = Number(changes.longitude);
+        if (Object.keys(addrSet).length) {
+          await collections.addresses.updateOne({ placeId: String(correction.placeId) }, { $set: addrSet });
+        }
+        if (correction.requesterId) {
+          await collections.contributionEvents.insertOne({
+            _id: randomUUID(),
+            userId: correction.requesterId,
+            placeId: String(correction.placeId),
+            eventType: 'place_correction_accepted',
+            createdAt: reviewedAt,
+          });
+        }
+      }
+      await collections.correctionRequests.updateOne({ _id: corrId }, {
+        $set: { status: decision, reviewedBy: req.authUser.id, reviewedAt, reviewNote: reason },
+      });
+      await collections.audit.insertOne({
+        _id: randomUUID(),
+        actorId: req.authUser.id,
+        action: decision === 'accepted' ? 'place_correction_accepted' : 'place_correction_rejected',
+        entityType: 'place_correction_requests',
+        entityId: corrId,
+        reason,
+        createdAt: reviewedAt,
+      });
+      return res.json({ status: decision });
+    }
+
+    if (submissionType !== 'place_suggestion') {
+      return res.status(400).json({ message: 'This listing type is not supported by the Mongo moderation backend.' });
     }
     const submissionId = toObjectId(req.body.submission_id);
     const suggestion = submissionId ? await collections.submissions.findOne({ _id: submissionId, status: 'pending' }) : null;
@@ -1387,6 +2572,7 @@ app.post('/api/rpc/:name', async (req, res) => {
       },
     });
     await collections.audit.insertOne({
+      _id: randomUUID(),
       actorId: req.authUser.id,
       action: decision === 'accepted' ? 'place_suggestion_accepted' : 'place_suggestion_rejected',
       entityType: 'place_suggestions',
@@ -1400,15 +2586,17 @@ app.post('/api/rpc/:name', async (req, res) => {
 });
 
 app.post('/api/data/query', async (req, res) => {
-  const { table, operation = 'select', filters = {}, payload = null, order = null, range = null } = req.body || {};
+  const { table, operation = 'select', order = null, range = null } = req.body || {};
+  const filters = sanitizePlainValue(req.body?.filters) || {};
+  const payload = sanitizePlainValue(req.body?.payload);
   const user = getUserFromRequest(req);
   try {
     if (operation === 'upsert') {
       if (!user) return res.status(401).json({ message: 'Sign in to continue.' });
       if (table === 'notification_preferences') {
         await collections.notificationPreferences.updateOne(
-          { userId: payload.user_id || user.id },
-          { $set: { ...payload, userId: payload.user_id || user.id, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+          { userId: user.id },
+          { $set: { ...payload, userId: user.id, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
           { upsert: true },
         );
         return res.json({ data: [payload], error: null });
@@ -1469,6 +2657,22 @@ app.post('/api/data/query', async (req, res) => {
           status: 'pending',
           createdAt: new Date(),
         });
+      } else if (table === 'place_correction_requests') {
+        const placeId = String(payload.place_id || '');
+        const changes = payload.requested_changes || {};
+        if (!placeId || !Object.keys(changes).length) {
+          return res.status(400).json({ message: 'Add at least one factual change for the moderation team to review.' });
+        }
+        const id = randomUUID();
+        await collections.correctionRequests.insertOne({
+          _id: id,
+          placeId,
+          requesterId: user.id,
+          requestedChanges: changes,
+          evidenceUrl: payload.evidence_url || null,
+          status: 'pending',
+          createdAt: new Date(),
+        });
       } else if (table === 'saved_places') {
         await collections.saved.updateOne(
           { userId: user.id, placeId: payload.place_id },
@@ -1481,15 +2685,27 @@ app.post('/api/data/query', async (req, res) => {
       } else if (table === 'place_suggestions') {
         return res.status(400).json({ message: 'Use place submission API for community listings.' });
       } else if (table === 'reports') {
+        const reportId = randomUUID();
+        const createdAt = new Date();
         await collections.reports.insertOne({
-          _id: randomUUID(),
+          _id: reportId,
           reporterId: user.id,
           reviewId: payload.review_id || null,
           placeId: payload.place_id || null,
+          commentId: payload.comment_id || null,
           reason: payload.reason,
           details: payload.details || '',
+          evidenceUrl: payload.evidence_url || null,
           status: 'open',
-          createdAt: new Date(),
+          createdAt,
+        });
+        await collections.moderationCases.insertOne({
+          _id: randomUUID(),
+          reportId,
+          status: 'open',
+          resolution: null,
+          createdAt,
+          updatedAt: createdAt,
         });
       } else if (table === 'comments') {
         const reviewId = String(payload.review_id || '');
@@ -1541,15 +2757,39 @@ app.post('/api/data/query', async (req, res) => {
         );
         if (result.upsertedCount) await syncReviewVoteCounts(String(payload.review_id));
       } else if (table === 'collections') {
+        const now = new Date();
         const result = await collections.collections.insertOne({
           userId: user.id,
           name: payload.name,
           description: payload.description || '',
           isPublic: Boolean(payload.is_public),
-          createdAt: new Date(),
-          updatedAt: new Date(),
+          createdAt: now,
+          updatedAt: now,
         });
-        payload.id = result.insertedId.toHexString();
+        payload.id = normalizeId(result.insertedId);
+        payload.created_at = now.toISOString();
+      } else if (table === 'collection_items') {
+        const collectionId = String(payload.collection_id || '');
+        const placeId = String(payload.place_id || '');
+        const coll = await collections.collections.findOne({ _id: toObjectId(collectionId) || collectionId, userId: user.id });
+        if (!coll) return res.status(403).json({ message: 'You can only update your own collections.' });
+        const existing = await collections.collectionItems.findOne({ collectionId, placeId });
+        if (existing) return res.status(409).json({ code: '23505', message: 'This place is already in that collection.' });
+        await collections.collectionItems.insertOne({
+          _id: randomUUID(),
+          collectionId,
+          placeId,
+          userId: user.id,
+          addedAt: new Date(),
+        });
+      } else if (table === 'profile_follows') {
+        const followedId = String(payload.followed_id || '');
+        if (!followedId || followedId === user.id) return res.status(400).json({ message: 'Cannot follow this profile.' });
+        await collections.profileFollows.updateOne(
+          { followerId: user.id, followedId },
+          { $setOnInsert: { followerId: user.id, followedId, createdAt: new Date() } },
+          { upsert: true },
+        );
       } else if (table === 'profiles') {
         await collections.profiles.updateOne({ _id: user.id }, { $set: profileUpdates(payload) }, { upsert: false });
       } else {
@@ -1563,7 +2803,12 @@ app.post('/api/data/query', async (req, res) => {
       if (table === 'saved_places') {
         await collections.saved.deleteOne({ userId: user.id, placeId: filters.place_id });
       } else if (table === 'collections') {
-        await collections.collections.deleteOne({ _id: toObjectId(filters.id), userId: user.id });
+        await collections.collections.deleteOne({ _id: toObjectId(filters.id) || filters.id, userId: user.id });
+        await collections.collectionItems.deleteMany({ collectionId: String(filters.id), userId: user.id });
+      } else if (table === 'collection_items') {
+        await collections.collectionItems.deleteOne({ collectionId: String(filters.collection_id), placeId: String(filters.place_id), userId: user.id });
+      } else if (table === 'profile_follows') {
+        await collections.profileFollows.deleteOne({ followerId: user.id, followedId: String(filters.followed_id) });
       } else if (table === 'comments') {
         await collections.comments.deleteOne({ _id: filters.id, authorId: user.id });
       } else if (table === 'review_votes') {
@@ -1580,11 +2825,18 @@ app.post('/api/data/query', async (req, res) => {
       if (table === 'profiles') {
         await collections.profiles.updateOne({ _id: user.id }, { $set: profileUpdates(payload) });
       } else if (table === 'saved_places') {
-        await collections.saved.updateOne({ userId: user.id, placeId: filters.place_id }, { $set: payload });
+        await collections.saved.updateOne({ userId: user.id, placeId: filters.place_id }, { $set: { privateNote: payload.private_note || '' } });
       } else if (table === 'collections') {
-        await collections.collections.updateOne({ _id: toObjectId(filters.id), userId: user.id }, { $set: payload });
+        const updates = { updatedAt: new Date() };
+        if (payload.name !== undefined) updates.name = String(payload.name);
+        if (payload.description !== undefined) updates.description = String(payload.description);
+        if (payload.is_public !== undefined) updates.isPublic = Boolean(payload.is_public);
+        await collections.collections.updateOne({ _id: toObjectId(filters.id) || filters.id, userId: user.id }, { $set: updates });
       } else if (table === 'notifications') {
-        await collections.notifications.updateMany({ _id: filters.id, userId: user.id }, { $set: payload });
+        const notifFilter = { userId: user.id };
+        if (filters.id) notifFilter._id = filters.id;
+        if (filters['is:read_at'] === null) notifFilter.readAt = null;
+        await collections.notifications.updateMany(notifFilter, { $set: { readAt: payload.read_at || new Date() } });
       } else {
         return res.status(400).json({ message: `Update for ${table} is not available in the Mongo backend.` });
       }
@@ -1612,8 +2864,24 @@ app.post('/api/data/query', async (req, res) => {
         created_at: row.createdAt,
       })), error: null });
     }
+    if (table === 'platform_settings') {
+      const role = user ? await roleForUser(user.id) : null;
+      if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+      const rows = await collections.platformSettings.find({}).sort({ settingKey: 1 }).toArray();
+      return res.json({ data: rows.map((row) => ({
+        setting_key: row.settingKey,
+        setting_value: row.settingValue,
+        updated_at: row.updatedAt,
+      })), error: null });
+    }
     if (table === 'place_categories') {
-      const rows = await collections.categories.find({ isActive: true }).sort({ sortOrder: 1 }).toArray();
+      const role = user ? await roleForUser(user.id) : null;
+      const isAdmin = role === 'administrator';
+      const filter = {};
+      if (filters.is_active !== undefined) filter.isActive = Boolean(filters.is_active);
+      else if (!isAdmin) filter.isActive = true;
+      if ('is:parent_id' in filters && filters['is:parent_id'] === null) filter.parentId = null;
+      const rows = await collections.categories.find(filter).sort({ sortOrder: 1, name: 1 }).toArray();
       return res.json({ data: rows.map((row) => ({
         id: row._id.toHexString(),
         parent_id: row.parentId || null,
@@ -1621,19 +2889,105 @@ app.post('/api/data/query', async (req, res) => {
         name: row.name,
         icon_key: row.iconKey,
         theme_key: row.themeKey,
+        sort_order: row.sortOrder ?? 10,
+        is_active: row.isActive !== false,
       })), error: null, count: rows.length });
     }
+    if (table === 'rating_criteria') {
+      const filter = {};
+      if (filters.is_active !== undefined) filter.isActive = Boolean(filters.is_active);
+      if (filters['!slug']) filter.slug = { $ne: String(filters['!slug']) };
+      if (filters.category_id) filter.categoryId = String(filters.category_id);
+      else if ('is:category_id' in filters && filters['is:category_id'] === null) filter.categoryId = null;
+      const rows = await collections.ratingCriteria.find(filter).sort({ sortOrder: 1, label: 1 }).toArray();
+      return res.json({ data: rows.map((row) => ({
+        id: row._id,
+        category_id: row.categoryId || null,
+        slug: row.slug,
+        label: row.label,
+        sort_order: row.sortOrder ?? 1,
+        is_active: row.isActive !== false,
+      })), error: null });
+    }
+    if (table === 'place_rating_summaries') {
+      const placeId = String(filters.place_id || '');
+      if (!placeId) return res.json({ data: [], error: null });
+      const reviews = await collections.reviews.find({ placeId, status: 'published' }).toArray();
+      if (!reviews.length) return res.json({ data: [], error: null });
+      const counts = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+      let sum = 0;
+      for (const r of reviews) {
+        const score = Math.min(5, Math.max(1, Math.round(Number(r.overallRating) || 0)));
+        counts[score] = (counts[score] || 0) + 1;
+        sum += Number(r.overallRating) || 0;
+      }
+      return res.json({
+        data: [{
+          place_id: placeId,
+          average_rating: Number((sum / reviews.length).toFixed(2)),
+          review_count: reviews.length,
+          rating_1_count: counts[1],
+          rating_2_count: counts[2],
+          rating_3_count: counts[3],
+          rating_4_count: counts[4],
+          rating_5_count: counts[5],
+        }],
+        error: null,
+      });
+    }
+    if (table === 'review_criterion_summaries') {
+      const placeId = String(filters.place_id || '');
+      if (!placeId) return res.json({ data: [], error: null });
+      const publishedReviews = await collections.reviews.find({ placeId, status: 'published' }).toArray();
+      const publishedIds = new Set(publishedReviews.map((r) => r._id));
+      if (!publishedIds.size) return res.json({ data: [], error: null });
+      const ratingRows = await collections.ratings.find({ placeId }).toArray();
+      const grouped = new Map();
+      for (const row of ratingRows) {
+        if (!publishedIds.has(row.reviewId)) continue;
+        const entry = grouped.get(row.criterionId) || { sum: 0, count: 0 };
+        entry.sum += Number(row.rating) || 0;
+        entry.count += 1;
+        grouped.set(row.criterionId, entry);
+      }
+      const criteriaRows = await collections.ratingCriteria.find({}).toArray();
+      const byId = new Map(criteriaRows.map((c) => [c._id, c]));
+      const summaries = [];
+      for (const [criterionId, stat] of grouped.entries()) {
+        const crit = byId.get(criterionId);
+        if (!crit) continue;
+        summaries.push({
+          criterion_id: criterionId,
+          slug: crit.slug,
+          label: crit.label,
+          average_rating: Number((stat.sum / stat.count).toFixed(2)),
+          review_count: stat.count,
+        });
+      }
+      summaries.sort((a, b) => a.label.localeCompare(b.label));
+      return res.json({ data: summaries, error: null });
+    }
     if (table === 'places') {
-      const filter = { status: 'published' };
-      if (filters.id) filter._id = toObjectId(filters.id);
+      const role = user ? await roleForUser(user.id) : null;
+      const isStaff = ['moderator', 'administrator'].includes(role);
+      const filter = {};
+      if (filters.status) filter.status = filters.status;
+      else if (!isStaff) filter.status = 'published';
+      if (filters.id) filter._id = toObjectId(filters.id) || filters.id;
       if (filters.slug) filter.slug = filters.slug;
-      const rows = await collections.places.find(filter).limit(200).toArray();
+      const limit = Math.min(500, Math.max(1, Number(range?.end != null ? (range.end - (range.start || 0) + 1) : 200)));
+      const rows = await collections.places.find(filter).sort({ updatedAt: -1 }).limit(limit).toArray();
       return res.json({ data: await Promise.all(rows.map(publicPlace)), error: null, count: rows.length });
     }
     if (table === 'profiles') {
-      if (filters.id) {
-        const profile = await collections.profiles.findOne({ _id: filters.id });
-        if (!profile || (!profile.isPublic && profile._id !== user?.id)) return res.json({ data: null, error: null });
+      const role = user ? await roleForUser(user.id) : null;
+      if (filters.id || filters.handle) {
+        const profile = filters.id
+          ? await collections.profiles.findOne({ _id: String(filters.id) })
+          : await collections.profiles.findOne({ handle: String(filters.handle) });
+        if (!profile || (!profile.isPublic && profile._id !== user?.id && !['moderator', 'administrator'].includes(role))) {
+          return res.json({ data: null, error: null });
+        }
         return res.json({ data: {
           id: profile._id,
           handle: profile.handle,
@@ -1641,8 +2995,60 @@ app.post('/api/data/query', async (req, res) => {
           bio: profile.bio || '',
           avatar_path: profile.avatarPath || null,
           is_public: profile.isPublic,
+          created_at: profile.createdAt || null,
         }, error: null });
       }
+      if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+      const rows = await collections.profiles.find({}).sort({ createdAt: -1 }).limit(200).toArray();
+      const data = await Promise.all(rows.map(async (profile) => {
+        const roles = await collections.roles.find({ userId: profile._id }).toArray();
+        return {
+          id: profile._id,
+          handle: profile.handle,
+          display_name: profile.displayName,
+          user_roles: roles.map((r) => ({ role: r.role })),
+        };
+      }));
+      return res.json({ data, error: null });
+    }
+    if (table === 'profile_locations') {
+      if (!user) return res.json({ data: null, error: null });
+      const loc = await collections.profileLocations.findOne({ userId: user.id });
+      const profile = !loc ? await collections.profiles.findOne({ _id: user.id }) : null;
+      const result = loc
+        ? { general_location: loc.generalLocation || '', share_location: Boolean(loc.shareLocation) }
+        : profile
+          ? { general_location: profile.generalLocation || '', share_location: Boolean(profile.showLocation) }
+          : null;
+      return res.json({ data: result, error: null });
+    }
+    if (table === 'profile_follows') {
+      if (!user) return res.json({ data: null, error: null });
+      const row = await collections.profileFollows.findOne({
+        followerId: user.id,
+        followedId: String(filters.followed_id || ''),
+      });
+      return res.json({ data: row ? { followed_id: row.followedId } : null, error: null });
+    }
+    if (table === 'user_achievements') {
+      const userId = String(filters.user_id || '');
+      if (!userId) return res.json({ data: [], error: null });
+      const rows = await collections.userAchievements.find({ userId }).sort({ awardedAt: -1 }).toArray();
+      return res.json({ data: rows.map((r) => ({ awarded_at: r.awardedAt, achievement: r.achievement })), error: null });
+    }
+    if (table === 'contribution_events') {
+      const userId = String(filters.user_id || '');
+      if (!userId) return res.json({ data: [], error: null });
+      const rows = await collections.contributionEvents.find({ userId }).sort({ createdAt: -1 }).limit(10).toArray();
+      const data = await Promise.all(rows.map(async (r) => {
+        const place = r.placeId ? await collections.places.findOne({ _id: toObjectId(r.placeId) || r.placeId }) : null;
+        return {
+          event_type: r.eventType,
+          created_at: r.createdAt,
+          place: place ? { slug: place.slug, name: place.name } : null,
+        };
+      }));
+      return res.json({ data, error: null });
     }
     if (table === 'user_roles') {
       if (filters.user_id) {
@@ -1730,6 +3136,129 @@ app.post('/api/data/query', async (req, res) => {
       }));
       return res.json({ data, error: null, count: data.length });
     }
+    if (table === 'place_correction_requests') {
+      const role = user ? await roleForUser(user.id) : null;
+      if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+      const status = filters.status || 'pending';
+      const rows = await collections.correctionRequests.find({ status }).sort({ createdAt: 1 }).limit(100).toArray();
+      const data = await Promise.all(rows.map(async (row) => {
+        const place = await collections.places.findOne({ _id: toObjectId(row.placeId) || row.placeId });
+        return {
+          id: row._id,
+          requested_changes: row.requestedChanges || {},
+          evidence_url: row.evidenceUrl || '',
+          created_at: row.createdAt,
+          place: place ? { name: place.name, slug: place.slug } : null,
+        };
+      }));
+      return res.json({ data, error: null, count: data.length });
+    }
+    if (table === 'moderation_cases') {
+      const role = user ? await roleForUser(user.id) : null;
+      if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+      const filter = {};
+      if (Array.isArray(filters['in:status'])) filter.status = { $in: filters['in:status'].map(String) };
+      const rows = await collections.moderationCases.find(filter).sort({ createdAt: 1 }).limit(100).toArray();
+      const data = await Promise.all(rows.map(async (row) => {
+        const report = await collections.reports.findOne({ _id: row.reportId });
+        let review = null;
+        let place = null;
+        let comment = null;
+        if (report?.reviewId) review = await collections.reviews.findOne({ _id: report.reviewId });
+        if (report?.placeId) place = await collections.places.findOne({ _id: toObjectId(report.placeId) || report.placeId });
+        if (report?.commentId) comment = await collections.comments.findOne({ _id: report.commentId });
+        return {
+          id: row._id,
+          status: row.status,
+          resolution: row.resolution,
+          created_at: row.createdAt,
+          report: report ? {
+            id: report._id,
+            reason: report.reason,
+            details: report.details,
+            evidence_url: report.evidenceUrl || null,
+            additional_information: report.additionalInformation || null,
+            review_id: report.reviewId || null,
+            place_id: report.placeId || null,
+            comment_id: report.commentId || null,
+            review: review ? {
+              id: review._id,
+              title: review.title,
+              body: review.body,
+              overall_rating: review.overallRating,
+              author_id: review.authorId,
+            } : null,
+            place: place ? { name: place.name } : null,
+            comment: comment ? { body: comment.body } : null,
+          } : null,
+        };
+      }));
+      return res.json({ data, error: null, count: data.length });
+    }
+    if (table === 'moderation_appeals') {
+      const role = user ? await roleForUser(user.id) : null;
+      const isMod = ['moderator', 'administrator'].includes(role);
+      const filter = {};
+      if (filters.appellant_id) {
+        if (filters.appellant_id !== user?.id && !isMod) return res.status(403).json({ message: 'Forbidden.' });
+        filter.appellantId = String(filters.appellant_id);
+      } else if (!isMod) {
+        return res.status(403).json({ message: 'Moderator access required.' });
+      }
+      if (filters.status) filter.status = String(filters.status);
+      const rows = await collections.moderationAppeals.find(filter).sort({ createdAt: order?.ascending === false ? -1 : 1 }).limit(100).toArray();
+      const data = await Promise.all(rows.map(async (row) => {
+        const action = await collections.moderationActions.findOne({ _id: row.actionId });
+        return {
+          id: row._id,
+          action_id: row.actionId,
+          appellant_id: row.appellantId,
+          appeal_reason: row.appealReason,
+          evidence_url: row.evidenceUrl || null,
+          status: row.status,
+          decision_note: row.decisionNote || null,
+          created_at: row.createdAt,
+          decided_at: row.decidedAt || null,
+          action: action ? {
+            action: action.action,
+            target_type: action.targetType,
+            target_id: action.targetId,
+            reason: action.reason,
+          } : null,
+        };
+      }));
+      return res.json({ data, error: null, count: data.length });
+    }
+    if (table === 'moderation_actions') {
+      const role = user ? await roleForUser(user.id) : null;
+      if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Administrator or moderator access required.' });
+      const rows = await collections.moderationActions.find({}).sort({ createdAt: -1 }).limit(50).toArray();
+      return res.json({ data: rows.map((row) => ({
+        id: row._id,
+        actor_id: row.actorId,
+        subject_user_id: row.subjectUserId || null,
+        action: row.action,
+        target_type: row.targetType,
+        target_id: row.targetId,
+        reason: row.reason,
+        created_at: row.createdAt,
+      })), error: null });
+    }
+    if (table === 'audit_logs') {
+      const role = user ? await roleForUser(user.id) : null;
+      if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+      const rows = await collections.audit.find({}).sort({ createdAt: -1 }).limit(50).toArray();
+      return res.json({ data: rows.map((row) => ({
+        id: row._id?.toHexString?.() || row._id,
+        actor_id: row.actorId || null,
+        action: row.action,
+        entity_type: row.entityType,
+        entity_id: row.entityId || null,
+        changed_fields: row.changedFields || [],
+        reason: row.reason || '',
+        created_at: row.createdAt,
+      })), error: null });
+    }
     if (table === 'saved_places') {
       if (!user) return res.json({ data: [], error: null });
       if (filters.user_id && filters.user_id !== user.id) return res.json({ data: [], error: null });
@@ -1741,14 +3270,35 @@ app.post('/api/data/query', async (req, res) => {
       if (filters.place_id) filter.placeId = filters.place_id;
       if (filters.author_id) filter.authorId = filters.author_id;
       if (filters.id) filter._id = filters.id;
+      if (filters.overall_rating != null) filter.overallRating = Number(filters.overall_rating);
       if (filters.status) filter.status = filters.status;
       const role = user ? await roleForUser(user.id) : null;
       const canViewPendingMedia = ['moderator', 'administrator'].includes(role);
       if (!canViewPendingMedia && (!user || filters.author_id !== user.id)) filter.status = 'published';
-      const rows = await collections.reviews.find(filter).sort({ publishedAt: -1, createdAt: -1 }).limit(range?.end - range?.start + 1 || 50).toArray();
+
+      const sortSpec = {};
+      if (order?.column === 'helpful_count') sortSpec.helpfulCount = order.ascending ? 1 : -1;
+      else if (order?.column === 'overall_rating') sortSpec.overallRating = order.ascending ? 1 : -1;
+      else if (order?.column === 'created_at') sortSpec.createdAt = order.ascending ? 1 : -1;
+      else {
+        sortSpec.publishedAt = -1;
+        sortSpec.createdAt = -1;
+      }
+
+      const start = Math.max(0, Number(range?.start) || 0);
+      const limit = Math.min(200, Math.max(1, (range?.end != null ? Number(range.end) - start + 1 : 50)));
+      const [totalCount, rows] = await Promise.all([
+        collections.reviews.countDocuments(filter),
+        collections.reviews.find(filter).sort(sortSpec).skip(start).limit(limit).toArray(),
+      ]);
+      const criteriaList = await collections.ratingCriteria.find({}).toArray();
+      const criteriaById = new Map(criteriaList.map((c) => [c._id, c]));
+
       const data = await Promise.all(rows.map(async (row) => {
-        const [profile, mediaRows] = await Promise.all([
-          collections.profiles.findOne({ _id: row.authorId }),
+        const [profile, place, ratingRows, mediaRows] = await Promise.all([
+          row.authorId ? collections.profiles.findOne({ _id: row.authorId }) : null,
+          row.placeId ? collections.places.findOne({ _id: toObjectId(row.placeId) || row.placeId }) : null,
+          collections.ratings.find({ reviewId: row._id }).toArray(),
           collections.reviewMedia.find({
             reviewId: row._id,
             ...(row.status === 'published'
@@ -1765,31 +3315,77 @@ app.post('/api/data/query', async (req, res) => {
           overall_rating: row.overallRating,
           visit_date: row.visitDate,
           visit_period: row.visitPeriod,
+          edited_at: row.editedAt || null,
           status: row.status,
           helpful_count: row.helpfulCount || 0,
           dislike_count: row.dislikeCount || 0,
           published_at: row.publishedAt || null,
           created_at: row.createdAt,
           author: profile ? [{ handle: profile.handle, display_name: profile.displayName }] : [],
-          ratings: [],
+          place: place ? { slug: place.slug, name: place.name } : null,
+          ratings: ratingRows.map((r) => {
+            const crit = criteriaById.get(r.criterionId);
+            return {
+              rating: r.rating,
+              criterion: crit ? { slug: crit.slug, label: crit.label } : null,
+            };
+          }),
           media: mediaRows.map((item) => ({
+            id: item._id,
             object_path: item.objectPath,
             mime_type: item.mimeType,
             status: item.status,
           })),
         };
       }));
-      return res.json({ data, error: null, count: data.length });
+      return res.json({ data, error: null, count: totalCount });
     }
     if (table === 'collections') {
-      const filter = { isPublic: true };
-      const rows = await collections.collections.find(filter).limit(50).toArray();
-      return res.json({ data: rows.map((row) => ({
-        id: row._id.toHexString(),
+      const filter = {};
+      if (filters.id) {
+        filter._id = toObjectId(filters.id) || filters.id;
+      } else if (filters.user_id) {
+        if (filters.user_id !== user?.id) filter.isPublic = true;
+        filter.userId = String(filters.user_id);
+      } else {
+        filter.isPublic = true;
+      }
+      const rows = await collections.collections.find(filter).sort({ createdAt: -1 }).limit(50).toArray();
+      const visible = rows.filter((row) => row.isPublic || row.userId === user?.id);
+      return res.json({ data: visible.map((row) => ({
+        id: row._id?.toHexString?.() || String(row._id),
         name: row.name,
         description: row.description,
         is_public: row.isPublic,
+        created_at: row.createdAt,
       })), error: null });
+    }
+    if (table === 'collection_items') {
+      const filter = {};
+      if (Array.isArray(filters['in:collection_id'])) {
+        filter.collectionId = { $in: filters['in:collection_id'].map(String) };
+      } else if (filters.collection_id) {
+        filter.collectionId = String(filters.collection_id);
+      }
+      const rows = await collections.collectionItems.find(filter).sort({ addedAt: -1 }).toArray();
+      const data = await Promise.all(rows.map(async (row) => {
+        const coll = await collections.collections.findOne({ _id: toObjectId(row.collectionId) || row.collectionId });
+        if (!coll || (!coll.isPublic && coll.userId !== user?.id)) return null;
+        const place = await collections.places.findOne({ _id: toObjectId(row.placeId) || row.placeId, status: 'published' });
+        return {
+          collection_id: row.collectionId,
+          place_id: row.placeId,
+          added_at: row.addedAt,
+          place: place ? {
+            id: normalizeId(place._id),
+            slug: place.slug,
+            name: place.name,
+            description: place.description || '',
+            cover_image_url: place.coverImageUrl || '',
+          } : null,
+        };
+      }));
+      return res.json({ data: data.filter(Boolean), error: null });
     }
     if (table === 'notification_preferences') {
       if (!user) return res.json({ data: null, error: null });
@@ -1807,12 +3403,13 @@ app.post('/api/data/query', async (req, res) => {
     }
     if (table === 'notifications') {
       if (!user) return res.json({ data: [], error: null });
-      const rows = await collections.notifications.find({ userId: user.id }).sort({ createdAt: -1 }).toArray();
+      const rows = await collections.notifications.find({ userId: user.id }).sort({ createdAt: -1 }).limit(50).toArray();
       return res.json({ data: rows.map((row) => ({
         id: row._id,
         kind: row.kind,
         title: row.title,
         body: row.body,
+        target_path: row.targetPath || null,
         read_at: row.readAt || null,
         created_at: row.createdAt,
       })), error: null });
@@ -1962,8 +3559,10 @@ app.get('/uploads/:fileName', async (req, res) => {
       return res.status(403).end();
     }
   }
+  const resolved = path.resolve(uploadDir, path.basename(upload.fileName));
+  if (!resolved.startsWith(uploadDir + path.sep)) return res.status(403).end();
   res.type(upload.mimeType);
-  return res.sendFile(path.resolve(uploadDir, upload.fileName));
+  return res.sendFile(resolved);
 });
 
 app.get('/api/user/profile', requireAuth, async (req, res) => {
@@ -2018,5 +3617,5 @@ app.use((error, req, res, next) => {
 });
 
 app.listen(port, host, () => {
-  console.log(`LENS Mongo API listening on http://127.0.0.1:${port}`);
+  console.log(`LENS API listening on http://${host}:${port}`);
 });

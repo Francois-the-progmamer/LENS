@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, ArrowUpRight, Check, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from './AuthContext';
-import { authErrorMessage, googleOAuthEnabled, safeReturnPath, supabase, supabaseConfigError } from '../lib/supabase';
+import { authErrorMessage, isMongoBackend, safeReturnPath, supabase, supabaseConfigError } from '../lib/supabase';
 import Brand from '../Brand';
 import RwandaPanorama from '../RwandaPanorama';
 
@@ -24,16 +24,21 @@ function AuthLayout({ children }) {
 }
 
 export function AuthPage({ mode }) {
-  const { configured } = useAuth();
+  const { configured, googleOAuthEnabled, googleAuthMode, refreshSession } = useAuth();
   const [searchParams] = useSearchParams();
   const [passwordVisible, setPasswordVisible] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [submittedEmail, setSubmittedEmail] = useState('');
+  const oauthCleanupRef = useRef(null);
   const navigate = useNavigate();
   const isSignup = mode === 'sign-up';
   const returnTo = safeReturnPath(searchParams.get('next'), '/');
+
+  useEffect(() => () => {
+    oauthCleanupRef.current?.();
+  }, []);
 
   const submit = async (event) => {
     event.preventDefault();
@@ -60,7 +65,7 @@ export function AuthPage({ mode }) {
           || !(data.session.user?.email_confirmed_at || data.session.user?.confirmed_at);
         setSubmittedEmail(verificationRequired ? email : '');
         if (verificationRequired) {
-          setMessage('Your account was created. Verify your email address before contributing.');
+          setMessage('Your account was created. Check your inbox and verify your email address before contributing.');
         } else {
           setMessage('Your account is ready. You can now save places and contribute.');
         }
@@ -79,17 +84,122 @@ export function AuthPage({ mode }) {
   const googleSignIn = async () => {
     setError('');
     if (!googleOAuthEnabled) {
-      setError('Google sign-in is disabled until the Google provider is configured in the Supabase project.');
+      setError('Google sign-in is currently unavailable on this server.');
       return;
     }
+
+    if (!isMongoBackend) {
+      setSubmitting(true);
+      try {
+        const { error: oauthError } = await supabase.auth.signInWithOAuth({
+          provider: 'google',
+          options: { redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(returnTo)}` },
+        });
+        if (oauthError) throw oauthError;
+      } catch (requestError) {
+        setError(authErrorMessage(requestError));
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (googleAuthMode === 'firebase') {
+      setSubmitting(true);
+      try {
+        const { error: firebaseError } = await supabase.auth.signInWithFirebaseGoogle();
+        if (firebaseError) throw firebaseError;
+        navigate(returnTo, { replace: true });
+      } catch (requestError) {
+        setError(authErrorMessage(requestError));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    oauthCleanupRef.current?.();
+    const popup = window.open('about:blank', 'lens_google_oauth', 'width=540,height=680,menubar=no,toolbar=no,status=no');
+    if (!popup) {
+      setError('Allow popups for this site in your browser to continue with Google sign-in.');
+      return;
+    }
+
     setSubmitting(true);
+    let settled = false;
+    let pollTimer = null;
+
+    const cleanup = () => {
+      window.removeEventListener('message', handleMessage);
+      if (pollTimer) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      oauthCleanupRef.current = null;
+    };
+
+    const completeSuccess = async (nextTarget) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        const session = await refreshSession();
+        if (session?.user) {
+          navigate(safeReturnPath(nextTarget, returnTo), { replace: true });
+          return;
+        }
+        setError('Google sign-in finished, but no active session was found. Please try again.');
+      } catch (sessionError) {
+        setError(authErrorMessage(sessionError));
+      } finally {
+        setSubmitting(false);
+      }
+    };
+
+    const handleMessage = (event) => {
+      if (event.origin !== window.location.origin) return;
+      if (event.source && event.source !== popup) return;
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        void completeSuccess(event.data.next);
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        settled = true;
+        cleanup();
+        setError(event.data.error || 'Google sign-in could not be completed.');
+        setSubmitting(false);
+      }
+    };
+
+    oauthCleanupRef.current = cleanup;
+    window.addEventListener('message', handleMessage);
+
+    pollTimer = window.setInterval(() => {
+      if (popup.closed && !settled) {
+        settled = true;
+        cleanup();
+        void refreshSession().then((session) => {
+          if (session?.user) {
+            navigate(returnTo, { replace: true });
+          } else {
+            setSubmitting(false);
+          }
+        }).catch(() => {
+          setSubmitting(false);
+        });
+      }
+    }, 500);
+
     try {
-      const { error: oauthError } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: { redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(returnTo)}` },
-      });
-      if (oauthError) throw oauthError;
+      const url = await supabase.auth.getGoogleOAuthUrl(returnTo);
+      if (popup.closed) {
+        settled = true;
+        cleanup();
+        setSubmitting(false);
+        return;
+      }
+      popup.location.href = url;
     } catch (requestError) {
+      settled = true;
+      cleanup();
+      try { popup.close(); } catch {}
       setError(authErrorMessage(requestError));
       setSubmitting(false);
     }
@@ -115,7 +225,7 @@ export function AuthPage({ mode }) {
     </form>
     <div className="auth-divider"><span>or</span></div>
     <button className="button button-light google-button" type="button" onClick={googleSignIn} disabled={submitting || !googleOAuthEnabled}><span className="google-g" aria-hidden="true">G</span>Continue with Google</button>
-    {!googleOAuthEnabled && <p className="provider-note">Google sign-in is unavailable until enabled by a LENS administrator.</p>}
+    {!googleOAuthEnabled && <p className="provider-note">Google sign-in is disabled until Google OAuth credentials are configured on the server.</p>}
     <p className="auth-switch">{isSignup ? 'Already have an account?' : 'New to LENS?'} <Link to={isSignup ? `/sign-in?next=${encodeURIComponent(returnTo)}` : `/sign-up?next=${encodeURIComponent(returnTo)}`}>{isSignup ? 'Sign in' : 'Create an account'} <ArrowUpRight size={14} /></Link></p>
     <p className="auth-note"><ShieldCheck size={14} /> Passwords are securely hashed and account sessions are stored through the LENS server.</p>
   </AuthLayout>;
@@ -218,8 +328,11 @@ export function AuthCallback() {
   const location = useLocation();
   const navigate = useNavigate();
   const [error, setError] = useState('');
+  const verifiedTokenRef = useRef('');
   const search = new URLSearchParams(location.search);
   const providerError = search.get('error_description') || search.get('error');
+  const token = search.get('token');
+  const tokenType = search.get('type');
   const next = safeReturnPath(search.get('next'), '/');
 
   useEffect(() => {
@@ -227,8 +340,28 @@ export function AuthCallback() {
       setError('The sign-in link could not be verified or has expired. Request a new link and try again.');
       return;
     }
+
+    if (token && (tokenType === 'signup' || tokenType === 'email_change' || tokenType === 'recovery')) {
+      const cacheKey = `${tokenType}:${token}`;
+      if (verifiedTokenRef.current === cacheKey) return;
+      verifiedTokenRef.current = cacheKey;
+
+      const verify = tokenType === 'recovery'
+        ? supabase.auth.verifyRecovery({ token })
+        : supabase.auth.verifyEmail({ token, type: tokenType });
+
+      void verify.then(({ error: verifyError }) => {
+        if (verifyError) {
+          setError(authErrorMessage(verifyError));
+          return;
+        }
+        navigate(tokenType === 'recovery' ? '/reset-password' : next, { replace: true });
+      });
+      return;
+    }
+
     if (!loading && user) navigate(next, { replace: true });
-  }, [loading, user, next, navigate, providerError]);
+  }, [loading, user, next, navigate, providerError, token, tokenType]);
 
   if (!supabase) return <AuthLayout><BackendNotice /></AuthLayout>;
   return <AuthLayout><p className="eyebrow">Secure sign-in</p><h1>{error ? 'We could not verify that link.' : 'Completing sign-in…'}</h1>{error ? <><p className="form-error" role="alert">{error}</p><Link className="button button-dark" to="/sign-in">Back to sign in <ArrowRight size={15} /></Link></> : <p role="status">Your session is being securely verified.</p>}</AuthLayout>;

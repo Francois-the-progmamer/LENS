@@ -4,14 +4,14 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"npm run dev:api\" \"vite --host 0.0.0.0\"",
+    "dev": "vite build && node server/index.mjs",
     "dev:api": "node server/index.mjs",
     "dev:all": "npm run dev",
     "start": "node server/index.mjs",
     "seed:mongo": "node server/seed.mjs",
     "seed:mongo:accounts": "node server/seed-accounts.mjs",
     "build": "vite build",
-    "preview": "concurrently \"npm run dev:api\" \"vite preview --host 0.0.0.0\"",
+    "preview": "vite build && node server/index.mjs",
     "test:db": "node scripts/test-database.mjs"
   },
   "dependencies": {
@@ -23,6 +23,7 @@
     "dotenv": "^16.4.7",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.6",
+    "firebase": "^13.5.1",
     "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.3",
     "leaflet": "^1.9.4",

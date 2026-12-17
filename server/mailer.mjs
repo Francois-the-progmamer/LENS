@@ -1,0 +1,90 @@
+import nodemailer from 'nodemailer';
+
+let cachedTransport = null;
+let cachedKey = '';
+
+export function isEmailConfigured() {
+  return Boolean(
+    process.env.SMTP_HOST?.trim()
+    && process.env.SMTP_USER?.trim()
+    && process.env.SMTP_PASS?.trim(),
+  );
+}
+
+function getTransport() {
+  const host = process.env.SMTP_HOST?.trim() || '';
+  const port = Number(process.env.SMTP_PORT || 587);
+  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
+  const user = process.env.SMTP_USER?.trim() || '';
+  const pass = process.env.SMTP_PASS?.trim() || '';
+  const key = `${host}:${port}:${secure}:${user}`;
+
+  if (!cachedTransport || cachedKey !== key) {
+    cachedTransport = nodemailer.createTransport({
+      host,
+      port,
+      secure,
+      auth: { user, pass },
+    });
+    cachedKey = key;
+  }
+  return cachedTransport;
+}
+
+export async function sendMail({ to, subject, text, html }) {
+  if (!isEmailConfigured()) {
+    const err = new Error('SMTP email delivery is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.');
+    err.code = 'email_not_configured';
+    throw err;
+  }
+  const from = process.env.SMTP_FROM?.trim() || `LENS <${process.env.SMTP_USER.trim()}>`;
+  const transport = getTransport();
+  return transport.sendMail({
+    from,
+    to,
+    subject,
+    text,
+    html,
+  });
+}
+
+export function verificationEmailTemplate({ displayName, verifyUrl }) {
+  const greeting = displayName ? `Hi ${displayName},` : 'Hello,';
+  return {
+    subject: 'Verify your LENS email address',
+    text: `${greeting}\n\nConfirm your email address to activate contributions and account features on LENS:\n\n${verifyUrl}\n\nThis link expires in 24 hours. If you did not create a LENS account, you can ignore this email.\n`,
+    html: `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;color:#263746;line-height:1.6;">
+      <h2 style="color:#263d53;">Verify your email address</h2>
+      <p>${greeting}</p>
+      <p>Confirm your email address to activate contributions and account features on LENS.</p>
+      <p style="margin:24px 0;"><a href="${verifyUrl}" style="display:inline-block;padding:12px 22px;background:#263d53;color:#ffffff;text-decoration:none;font-weight:700;">Verify email address</a></p>
+      <p style="font-size:12px;color:#71808b;">This link expires in 24 hours. If you did not request this, you can safely ignore this email.</p>
+    </div>`,
+  };
+}
+
+export function passwordResetEmailTemplate({ resetUrl }) {
+  return {
+    subject: 'Reset your LENS password',
+    text: `We received a request to reset your LENS password.\n\nUse this single-use link to choose a new password:\n\n${resetUrl}\n\nThis link expires in 30 minutes. If you did not request a password reset, you can ignore this email.\n`,
+    html: `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;color:#263746;line-height:1.6;">
+      <h2 style="color:#263d53;">Reset your password</h2>
+      <p>We received a request to reset the password for your LENS account.</p>
+      <p style="margin:24px 0;"><a href="${resetUrl}" style="display:inline-block;padding:12px 22px;background:#263d53;color:#ffffff;text-decoration:none;font-weight:700;">Choose a new password</a></p>
+      <p style="font-size:12px;color:#71808b;">This link expires in 30 minutes. If you did not request a password reset, you can safely ignore this email.</p>
+    </div>`,
+  };
+}
+
+export function reauthCodeEmailTemplate({ code }) {
+  return {
+    subject: 'Your LENS security verification code',
+    text: `Use this one-time security code to confirm your password change on LENS:\n\n${code}\n\nThis code expires in 10 minutes.\n`,
+    html: `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;color:#263746;line-height:1.6;">
+      <h2 style="color:#263d53;">Security verification code</h2>
+      <p>Enter this one-time code on LENS to confirm your password change:</p>
+      <p style="font-size:28px;font-weight:800;letter-spacing:6px;color:#263d53;margin:20px 0;">${code}</p>
+      <p style="font-size:12px;color:#71808b;">This code expires in 10 minutes. Never share this code with anyone.</p>
+    </div>`,
+  };
+}
