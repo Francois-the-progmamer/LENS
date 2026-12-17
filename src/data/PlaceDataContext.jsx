@@ -1,0 +1,130 @@
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { categories as previewCategories, imageUrl, places as previewPlaces } from '../data';
+import { supabase } from '../lib/supabase';
+
+const PlaceDataContext = createContext(null);
+const categoryByName = new Map(previewCategories.map((category) => [category.name, category]));
+
+function toPlace(row) {
+  const category = Array.isArray(row.category) ? row.category[0] : row.category;
+  const subcategory = Array.isArray(row.subcategory) ? row.subcategory[0] : row.subcategory;
+  const address = Array.isArray(row.address) ? row.address[0] : row.address;
+  const contacts = (row.contacts || []).filter((contact) => contact.is_public);
+  const placePhoto = (row.photos || []).find((photo) => photo.is_cover) || (row.photos || [])[0];
+  const phone = contacts.find((contact) => contact.kind === 'phone')?.value || '';
+  const website = contacts.find((contact) => contact.kind === 'website')?.value || row.website_url || '';
+  const localCategory = categoryByName.get(category?.name);
+  const photoUrl = placePhoto?.source_url
+    || (placePhoto?.object_path ? supabase.storage.from('place-media').getPublicUrl(placePhoto.object_path).data.publicUrl : '');
+  const coverImageUrl = row.cover_image_url || photoUrl;
+  const addressParts = address
+    ? [address.address_line1, address.address_line2, address.neighbourhood, address.locality, address.district, address.region, address.country_name || address.country_code].filter(Boolean)
+    : [];
+  const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const hours = row.opening_hours_verified_at
+    ? (row.opening_hours || []).map((item) => {
+      const day = weekdays[item.weekday];
+      if (item.is_closed) return `${day}: closed`;
+      if (item.all_day) return `${day}: open 24 hours`;
+      return `${day}: ${item.opens_at?.slice(0, 5) || ''}–${item.closes_at?.slice(0, 5) || ''}${item.closes_next_day ? ' (next day)' : ''}`;
+    }).join('; ')
+    : '';
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    categoryId: row.category_id,
+    category: category?.name || 'Other places',
+    subcategory: subcategory?.name || '',
+    location: address ? [address.neighbourhood, address.locality, address.region, address.country_name || address.country_code].filter(Boolean).join(', ') : '',
+    address: addressParts.join(', '),
+    description: row.description || '',
+    image: localCategory?.image || previewCategories[7].image,
+    coverImageUrl,
+    imageAlt: placePhoto?.alt_text || (coverImageUrl ? row.name : `Representative photograph for ${category?.name || 'this place category'}; not verified at this location.`),
+    imageIsRepresentative: !coverImageUrl,
+    tags: row.features || [],
+    hours,
+    phone,
+    website,
+    latitude: address?.latitude ?? null,
+    longitude: address?.longitude ?? null,
+    averageRating: null,
+    reviewCount: 0,
+    ratingDistribution: {},
+    priceLevel: row.price_level ?? null,
+    features: row.features || [],
+    operatingStatus: row.operating_status || 'unknown',
+    verificationStatus: row.verification_status || 'unverified',
+    dataSource: row.data_source || 'unverified',
+    dataSourceUrl: row.data_source_url || '',
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+    isPreview: false,
+  };
+}
+
+export function placeImage(place, width = 900) {
+  return place.coverImageUrl || imageUrl(place.image, width);
+}
+
+export function PlaceDataProvider({ children }) {
+  const [places, setPlaces] = useState(supabase ? [] : previewPlaces.map((place) => ({ ...place, isPreview: true })));
+  const [categories, setCategories] = useState(supabase ? [] : previewCategories);
+  const [subcategories, setSubcategories] = useState([]);
+  const [loading, setLoading] = useState(Boolean(supabase));
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!supabase) {
+      setLoading(false);
+      return undefined;
+    }
+    let active = true;
+
+    Promise.all([
+      supabase.from('place_categories').select('id,parent_id,slug,name,icon_key,theme_key,sort_order').eq('is_active', true).order('sort_order'),
+      supabase.from('places')
+        .select('id,slug,name,description,website_url,data_source,data_source_url,created_at,updated_at,cover_image_url,price_level,features,operating_status,verification_status,opening_hours_verified_at,category_id,category:place_categories!places_category_id_fkey(id,name,slug,icon_key,theme_key),subcategory:place_categories!places_subcategory_id_fkey(name,slug),address:place_addresses!place_addresses_place_id_fkey(address_line1,address_line2,neighbourhood,locality,district,region,country_code,country_name,latitude,longitude),contacts:place_contacts!place_contacts_place_id_fkey(kind,value,is_public),opening_hours:place_opening_hours!place_opening_hours_place_id_fkey(weekday,is_closed,all_day,opens_at,closes_at,closes_next_day),photos:place_media!place_media_place_id_fkey(object_path,alt_text,source_url,is_cover)')
+        .eq('status', 'published')
+        .order('name'),
+    ]).then(([categoryResult, placeResult]) => {
+      if (categoryResult.error) throw categoryResult.error;
+      if (placeResult.error) throw placeResult.error;
+      if (!active) return;
+
+      const normalizedCategories = categoryResult.data.filter((item) => !item.parent_id).map((item) => {
+        const local = categoryByName.get(item.name);
+        return { ...local, id: item.id, name: item.name, slug: item.slug, icon: item.icon_key || local?.icon || 'Ellipsis', color: item.theme_key || local?.color || 'blue' };
+      });
+      const activeRootIds = new Set(normalizedCategories.map((item) => item.id));
+      setSubcategories(categoryResult.data.filter((item) => item.parent_id && activeRootIds.has(item.parent_id)).map((item) => ({
+        id: item.id,
+        parentId: item.parent_id,
+        name: item.name,
+        slug: item.slug,
+      })));
+      setCategories(normalizedCategories);
+      setPlaces(placeResult.data.map(toPlace));
+      setError('');
+    }).catch((loadError) => {
+      if (active) {
+        setPlaces([]);
+        setCategories([]);
+        setSubcategories([]);
+        setError(loadError.message || 'Published place data could not be loaded.');
+      }
+    }).finally(() => { if (active) setLoading(false); });
+
+    return () => { active = false; };
+  }, []);
+
+  const value = useMemo(() => ({ places, categories, subcategories, loading, error, isPreview: !supabase }), [places, categories, subcategories, loading, error]);
+  return <PlaceDataContext.Provider value={value}>{children}</PlaceDataContext.Provider>;
+}
+
+export function usePlaceData() {
+  const context = useContext(PlaceDataContext);
+  if (!context) throw new Error('usePlaceData must be used within PlaceDataProvider.');
+  return context;
+}

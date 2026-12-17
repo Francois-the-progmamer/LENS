@@ -1,0 +1,44 @@
+{
+  "name": "lens-place-discovery",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"npm run dev:api\" \"vite --host 0.0.0.0\"",
+    "dev:api": "node server/index.mjs",
+    "dev:all": "npm run dev",
+    "start": "node server/index.mjs",
+    "seed:mongo": "node server/seed.mjs",
+    "seed:mongo:accounts": "node server/seed-accounts.mjs",
+    "build": "vite build",
+    "preview": "concurrently \"npm run dev:api\" \"vite preview --host 0.0.0.0\"",
+    "test:db": "node scripts/test-database.mjs"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.120.1",
+    "bcryptjs": "^3.0.3",
+    "concurrently": "^10.1.0",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^16.4.7",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "leaflet": "^1.9.4",
+    "lucide-react": "^0.468.0",
+    "mongodb": "^7.10.1",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-leaflet": "^4.2.1",
+    "react-router-dom": "^7.18.7",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.0.5"
+  }
+}

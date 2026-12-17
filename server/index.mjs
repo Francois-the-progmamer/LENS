@@ -1,0 +1,2022 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import { rateLimit } from 'express-rate-limit';
+import cookieParser from 'cookie-parser';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import multer from 'multer';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { MongoClient, ObjectId } from 'mongodb';
+
+const app = express();
+const port = Number(process.env.API_PORT || 8787);
+const isProduction = process.env.NODE_ENV === 'production';
+const host = process.env.API_HOST || (isProduction ? '0.0.0.0' : '127.0.0.1');
+const mongoUri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
+const databaseName = process.env.MONGODB_DATABASE || 'lens';
+const defaultJwtSecret = 'lens-local-development-secret-change-before-production';
+const jwtSecret = process.env.LENS_JWT_SECRET || defaultJwtSecret;
+if (isProduction && (jwtSecret === defaultJwtSecret || jwtSecret.length < 32 || jwtSecret.startsWith('replace-with-'))) {
+  throw new Error('Production requires a unique LENS_JWT_SECRET of at least 32 characters.');
+}
+if (isProduction && !process.env.MONGODB_URI) {
+  throw new Error('Production requires MONGODB_URI to be configured.');
+}
+if (isProduction && /(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/,?]|$)/i.test(mongoUri)) {
+  throw new Error('Production MONGODB_URI must point to a remote database, not loopback.');
+}
+if (isProduction && process.env.LOCAL_AUTO_VERIFY === 'true') {
+  throw new Error('LOCAL_AUTO_VERIFY must not be enabled in production.');
+}
+const allowedOrigins = new Set((process.env.LENS_ALLOWED_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean));
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const uploadDir = path.resolve(__dirname, '../public/uploads');
+await mkdir(uploadDir, { recursive: true });
+
+app.disable('x-powered-by');
+app.use(helmet({ crossOriginResourcePolicy: false }));
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || !isProduction || allowedOrigins.has(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true,
+}));
+app.use(express.json({ limit: '2mb' }));
+app.use(cookieParser());
+app.use('/api', rateLimit({
+  windowMs: 60 * 1000,
+  limit: 120,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+}));
+
+const client = new MongoClient(mongoUri);
+await client.connect();
+const db = client.db(databaseName);
+
+const collections = {
+  categories: db.collection('place_categories'),
+  places: db.collection('places'),
+  addresses: db.collection('place_addresses'),
+  contacts: db.collection('place_contacts'),
+  hours: db.collection('place_opening_hours'),
+  media: db.collection('place_media'),
+  users: db.collection('users'),
+  profiles: db.collection('profiles'),
+  roles: db.collection('user_roles'),
+  reviews: db.collection('reviews'),
+  ratings: db.collection('review_ratings'),
+  reviewVotes: db.collection('review_votes'),
+  reviewMedia: db.collection('review_media'),
+  suggestionMedia: db.collection('place_suggestion_media'),
+  uploads: db.collection('uploads'),
+  comments: db.collection('comments'),
+  reports: db.collection('reports'),
+  notifications: db.collection('notifications'),
+  notificationPreferences: db.collection('notification_preferences'),
+  saved: db.collection('saved_places'),
+  collections: db.collection('collections'),
+  collectionItems: db.collection('collection_items'),
+  submissions: db.collection('place_suggestions'),
+  correctionRequests: db.collection('place_correction_requests'),
+  audit: db.collection('audit_logs'),
+  guidelines: db.collection('community_guidelines'),
+  guidelineHistory: db.collection('community_guideline_history'),
+};
+
+await Promise.all([
+  collections.users.createIndex({ email: 1 }, { unique: true }),
+  collections.places.createIndex({ name: 'text', description: 'text', alternateNames: 'text' }),
+  collections.places.createIndex({ status: 1, slug: 1 }),
+  collections.reviews.createIndex({ placeId: 1, status: 1 }),
+  collections.reviews.createIndex({ title: 'text', body: 'text' }),
+  collections.reviewVotes.createIndex({ reviewId: 1, userId: 1 }, { unique: true }),
+  collections.reviewMedia.createIndex({ objectPath: 1 }, { unique: true }),
+  collections.suggestionMedia.createIndex({ objectPath: 1 }, { unique: true }),
+  collections.uploads.createIndex({ userId: 1, bucket: 1 }),
+  collections.comments.createIndex({ reviewId: 1, status: 1 }),
+  collections.comments.createIndex({ body: 'text' }),
+  collections.submissions.createIndex({ requesterId: 1, status: 1, duplicateKey: 1 }),
+]);
+
+async function syncReviewVoteCounts(reviewId) {
+  const [likeCount, dislikeCount] = await Promise.all([
+    collections.reviewVotes.countDocuments({ reviewId, vote: { $ne: 'dislike' } }),
+    collections.reviewVotes.countDocuments({ reviewId, vote: 'dislike' }),
+  ]);
+  await collections.reviews.updateOne({ _id: reviewId }, {
+    $set: { helpfulCount: likeCount, dislikeCount },
+  });
+  return { like_count: likeCount, dislike_count: dislikeCount };
+}
+
+function normalizeId(value) {
+  if (!value) return null;
+  if (value instanceof ObjectId) return value.toHexString();
+  return String(value);
+}
+
+function authToken(req) {
+  const header = req.get('authorization');
+  if (header?.startsWith('Bearer ')) return header.slice(7);
+  return req.cookies?.lens_session || null;
+}
+
+function getUserFromRequest(req) {
+  const token = authToken(req);
+  if (!token) return null;
+  try {
+    return jwt.verify(token, jwtSecret);
+  } catch {
+    return null;
+  }
+}
+
+function requireAuth(req, res, next) {
+  const user = getUserFromRequest(req);
+  if (!user) return res.status(401).json({ error: 'authentication_required', message: 'Sign in to continue.' });
+  req.authUser = user;
+  next();
+}
+
+async function roleForUser(userId) {
+  const roles = await collections.roles.find({ userId }).toArray();
+  const values = roles.map((item) => item.role);
+  if (values.includes('administrator')) return 'administrator';
+  if (values.includes('moderator')) return 'moderator';
+  if (values.includes('registered_user')) return 'registered_user';
+  return null;
+}
+
+function requireRole(...allowed) {
+  return async (req, res, next) => {
+    const role = await roleForUser(req.authUser.id);
+    if (!allowed.includes(role)) return res.status(403).json({ error: 'insufficient_permissions', message: 'You do not have permission to perform this action.' });
+    req.authRole = role;
+    next();
+  };
+}
+
+async function publicPlace(place) {
+  if (!place) return null;
+  const [category, subcategory, address, contacts, openingHours, photos, reviewStats] = await Promise.all([
+    place.categoryId ? collections.categories.findOne({ _id: toObjectId(place.categoryId) }) : null,
+    place.subcategoryId ? collections.categories.findOne({ _id: toObjectId(place.subcategoryId) }) : null,
+    collections.addresses.findOne({ placeId: place._id.toHexString() }),
+    collections.contacts.find({ placeId: place._id.toHexString(), isPublic: true }).toArray(),
+    collections.hours.find({ placeId: place._id.toHexString() }).sort({ weekday: 1 }).toArray(),
+    collections.media.find({ placeId: place._id.toHexString(), status: 'published' }).sort({ isCover: -1, createdAt: -1 }).toArray(),
+    collections.reviews.aggregate([
+      { $match: { placeId: place._id.toHexString(), status: 'published' } },
+      { $group: { _id: null, averageRating: { $avg: '$overallRating' }, reviewCount: { $sum: 1 }, lastReviewedAt: { $max: '$publishedAt' } } },
+    ]).toArray(),
+  ]);
+  const rating = reviewStats[0] || null;
+  return {
+    id: place._id.toHexString(),
+    slug: place.slug,
+    name: place.name,
+    alternateNames: place.alternateNames || [],
+    category_id: place.categoryId,
+    category: category ? [{ id: category._id.toHexString(), name: category.name, slug: category.slug }] : [],
+    subcategory: subcategory ? [{ id: subcategory._id.toHexString(), name: subcategory.name, slug: subcategory.slug }] : [],
+    address: address ? [address] : [],
+    contacts: contacts.map((item) => ({ kind: item.kind, value: item.value, is_public: item.isPublic })),
+    opening_hours: openingHours,
+    photos: photos.map((item) => ({
+      object_path: item.objectPath,
+      alt_text: item.altText,
+      source_url: item.sourceUrl,
+      is_cover: item.isCover,
+    })),
+    description: place.description || '',
+    website_url: place.websiteUrl || '',
+    cover_image_url: place.coverImageUrl || '',
+    status: place.status,
+    price_level: place.priceLevel ?? null,
+    features: place.features || [],
+    operating_status: place.operatingStatus || 'unknown',
+    verification_status: place.verificationStatus || 'unverified',
+    data_source: place.dataSource || 'community',
+    data_source_url: place.dataSourceUrl || '',
+    created_at: place.createdAt,
+    updated_at: place.updatedAt,
+    averageRating: rating ? Number(rating.averageRating.toFixed(2)) : null,
+    reviewCount: rating?.reviewCount || 0,
+  };
+}
+
+function toObjectId(value) {
+  if (value instanceof ObjectId) return value;
+  try {
+    return new ObjectId(String(value));
+  } catch {
+    return null;
+  }
+}
+
+function profileUpdates(payload) {
+  const fields = {
+    handle: 'handle',
+    display_name: 'displayName',
+    bio: 'bio',
+    avatar_path: 'avatarPath',
+    is_public: 'isPublic',
+    show_location: 'showLocation',
+    general_location: 'generalLocation',
+  };
+  return Object.fromEntries(Object.entries(payload || {})
+    .filter(([key]) => Object.hasOwn(fields, key))
+    .map(([key, value]) => [fields[key], value]));
+}
+
+const allowedImageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const reviewPolicyViolations = new Set([
+  'harassment',
+  'spam',
+  'privacy',
+  'impersonation',
+  'misleading_content',
+  'conflict_of_interest',
+  'irrelevant',
+  'other_policy_violation',
+]);
+
+function imageMimeType(buffer) {
+  if (buffer.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
+  if (buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+async function ownedUpload(objectPath, userId, bucket) {
+  if (typeof objectPath !== 'string' || !objectPath.startsWith('/uploads/')) return null;
+  return collections.uploads.findOne({ _id: objectPath, userId, bucket });
+}
+
+async function removeStoredFile(filePath) {
+  try {
+    await unlink(filePath);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+async function seedMinimumData() {
+  if (await collections.guidelines.countDocuments() === 0) {
+    await collections.guidelines.insertOne({
+      _id: '1',
+      body: 'Be honest about your experience.\n\nShare useful, specific and lawful feedback based on your own visit. Critical opinions are welcome. Harassment, threats, spam, impersonation and exposed private information are not.',
+      version: 1,
+      status: 'published',
+      updatedAt: new Date(),
+      createdAt: new Date(),
+    });
+  }
+  if (await collections.categories.countDocuments() === 0) {
+    await collections.categories.insertMany([
+      { slug: 'eat-drink', name: 'Eat & drink', iconKey: 'Utensils', themeKey: 'rose', sortOrder: 1, isActive: true },
+      { slug: 'stay', name: 'Stay', iconKey: 'BedDouble', themeKey: 'blue', sortOrder: 2, isActive: true },
+      { slug: 'health', name: 'Health', iconKey: 'HeartPulse', themeKey: 'sage', sortOrder: 3, isActive: true },
+      { slug: 'learn', name: 'Learn', iconKey: 'GraduationCap', themeKey: 'amber', sortOrder: 4, isActive: true },
+      { slug: 'shop', name: 'Shop', iconKey: 'ShoppingBag', themeKey: 'rose', sortOrder: 5, isActive: true },
+      { slug: 'explore', name: 'Explore', iconKey: 'Compass', themeKey: 'blue', sortOrder: 6, isActive: true },
+      { slug: 'get-around', name: 'Get around', iconKey: 'Bus', themeKey: 'sage', sortOrder: 7, isActive: true },
+      { slug: 'more', name: 'More places', iconKey: 'Ellipsis', themeKey: 'amber', sortOrder: 8, isActive: true },
+    ].map((item) => ({ ...item, createdAt: new Date() })));
+  }
+  if (await collections.places.countDocuments() === 0) {
+    const category = await collections.categories.findOne({ slug: 'eat-drink' });
+    const placeId = new ObjectId();
+    await collections.places.insertOne({
+      _id: placeId,
+      slug: 'kigali-community-cafe',
+      name: 'Kigali Community Cafe',
+      alternateNames: ['Community Cafe Kigali'],
+      categoryId: category._id.toHexString(),
+      description: 'A welcoming neighborhood cafe in Kigali.',
+      status: 'published',
+      coverImageUrl: '',
+      features: ['wifi', 'outdoor-seating'],
+      operatingStatus: 'open',
+      verificationStatus: 'unverified',
+      dataSource: 'community',
+      createdBy: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await collections.addresses.insertOne({
+      placeId: placeId.toHexString(),
+      addressLine1: 'KN 3 Avenue',
+      locality: 'Kigali',
+      district: 'Nyarugenge',
+      region: 'Kigali City',
+      countryCode: 'RW',
+      countryName: 'Rwanda',
+      latitude: -1.9536,
+      longitude: 30.0606,
+    });
+  }
+}
+
+await seedMinimumData();
+
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok', database: databaseName, mongo: 'connected', timestamp: new Date().toISOString() });
+});
+
+app.post('/api/auth/signup', async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  const displayName = String(req.body.displayName || '').trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Enter a valid email address.' });
+  if (password.length < 12) return res.status(400).json({ message: 'Choose a password with at least 12 characters.' });
+  if (await collections.users.findOne({ email })) return res.status(409).json({ message: 'An account may already use that email.' });
+  const passwordHash = await bcrypt.hash(password, 12);
+  const id = randomUUID();
+  await collections.users.insertOne({
+    _id: id,
+    email,
+    passwordHash,
+    emailConfirmedAt: process.env.LOCAL_AUTO_VERIFY === 'true' ? new Date() : null,
+    createdAt: new Date(),
+  });
+  await collections.profiles.insertOne({
+    _id: id,
+    handle: `member-${randomUUID().slice(0, 8)}`,
+    displayName: displayName || email.split('@')[0],
+    isPublic: true,
+    createdAt: new Date(),
+  });
+  await collections.roles.insertOne({ userId: id, role: 'registered_user', createdAt: new Date() });
+  const session = jwt.sign({ id, email }, jwtSecret, { expiresIn: '7d' });
+  res.cookie('lens_session', session, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+  res.status(201).json({
+    session: {
+      access_token: session,
+      user: {
+        id,
+        email,
+        email_confirmed_at: process.env.LOCAL_AUTO_VERIFY === 'true' ? new Date() : null,
+        confirmed_at: process.env.LOCAL_AUTO_VERIFY === 'true' ? new Date() : null,
+      },
+    },
+  });
+});
+
+app.post('/api/auth/signin', async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  const user = await collections.users.findOne({ email });
+  if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+    return res.status(401).json({ message: 'That email and password combination was not recognized.' });
+  }
+  const session = jwt.sign({ id: user._id, email }, jwtSecret, { expiresIn: '7d' });
+  res.cookie('lens_session', session, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+  return res.json({
+    session: {
+      access_token: session,
+      user: { id: user._id, email, email_confirmed_at: user.emailConfirmedAt, confirmed_at: user.emailConfirmedAt },
+    },
+  });
+});
+
+app.get('/api/auth/session', async (req, res) => {
+  const authenticatedUser = getUserFromRequest(req);
+  if (!authenticatedUser) return res.json({ session: null });
+  const user = await collections.users.findOne(
+    { _id: authenticatedUser.id },
+    { projection: { email: 1, emailConfirmedAt: 1 } },
+  );
+  if (!user) {
+    res.clearCookie('lens_session');
+    return res.json({ session: null });
+  }
+  const confirmedAt = user.emailConfirmedAt || null;
+  return res.json({
+    session: {
+      access_token: authToken(req),
+      user: { id: authenticatedUser.id, email: user.email, email_confirmed_at: confirmedAt, confirmed_at: confirmedAt },
+    },
+  });
+});
+
+app.post('/api/auth/signout', (_req, res) => {
+  res.clearCookie('lens_session');
+  res.json({ success: true });
+});
+
+app.post('/api/auth/password-reset', (_req, res) => {
+  return res.status(503).json({ message: 'Email delivery is not configured for the Mongo API. Configure an email provider to use verification and password recovery.' });
+});
+
+app.post('/api/auth/update-password', requireAuth, async (req, res) => {
+  const password = String(req.body.password || '');
+  if (password.length < 12) return res.status(400).json({ message: 'Choose a password with at least 12 characters.' });
+  const passwordHash = await bcrypt.hash(password, 12);
+  await collections.users.updateOne({ _id: req.authUser.id }, { $set: { passwordHash, passwordUpdatedAt: new Date() } });
+  res.json({ success: true });
+});
+
+app.post('/api/auth/update-email', requireAuth, async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Enter a valid email address.' });
+  if (await collections.users.findOne({ email, _id: { $ne: req.authUser.id } })) {
+    return res.status(409).json({ message: 'An account already uses that email.' });
+  }
+  await collections.users.updateOne({ _id: req.authUser.id }, { $set: { email, emailConfirmedAt: new Date() } });
+  await collections.profiles.updateOne({ _id: req.authUser.id }, { $set: { email } });
+  res.json({ success: true });
+});
+
+app.post('/api/account/delete', requireAuth, async (req, res) => {
+  if (req.body.confirmation !== 'DELETE MY ACCOUNT') {
+    return res.status(400).json({ message: 'Type DELETE MY ACCOUNT exactly to confirm.' });
+  }
+  const userId = req.authUser.id;
+  await collections.profiles.deleteOne({ _id: userId });
+  await collections.saved.deleteMany({ userId });
+  await collections.collections.deleteMany({ userId });
+  await collections.collectionItems.deleteMany({ userId });
+  await collections.notificationPreferences.deleteMany({ userId });
+  await collections.notifications.deleteMany({ userId });
+  await db.collection('profile_locations').deleteMany({ userId });
+  await collections.comments.updateMany({ authorId: userId }, { $set: { authorId: null } });
+  await collections.reviews.updateMany({ authorId: userId }, { $set: { authorId: null, profileDetachedAt: new Date() } });
+  await db.collection('review_votes').deleteMany({ userId });
+  await collections.reports.deleteMany({ reporterId: userId });
+  await collections.users.deleteOne({ _id: userId });
+  res.clearCookie('lens_session');
+  res.json({ success: true });
+});
+
+app.get('/api/categories', async (_req, res) => {
+  const rows = await collections.categories.find({ isActive: true }).sort({ sortOrder: 1 }).toArray();
+  res.json(rows.map((row) => ({
+    id: row._id.toHexString(),
+    parent_id: row.parentId || null,
+    slug: row.slug,
+    name: row.name,
+    icon_key: row.iconKey,
+    theme_key: row.themeKey,
+  })));
+});
+
+app.get('/api/places', async (req, res) => {
+  const status = req.query.status || 'published';
+  const rows = await collections.places.find({ status }).limit(Number(req.query.limit || 200)).toArray();
+  const normalized = await Promise.all(rows.map(publicPlace));
+  res.json(normalized);
+});
+
+app.get('/api/places/:id', async (req, res) => {
+  const id = toObjectId(req.params.id);
+  const place = id
+    ? await collections.places.findOne({ _id: id, status: 'published' })
+    : await collections.places.findOne({ slug: req.params.id, status: 'published' });
+  if (!place) return res.status(404).json({ message: 'Place not found.' });
+  res.json(await publicPlace(place));
+});
+
+app.post('/api/search', async (req, res) => {
+  const query = String(req.body.query || '').trim();
+  const page = Number(req.body.page || 0);
+  const pageSize = Math.min(50, Number(req.body.pageSize || 12));
+  const category = req.body.filters?.category;
+  const location = req.body.filters?.location;
+  const filter = { status: 'published' };
+  if (category) {
+    const categoryDoc = await collections.categories.findOne({ $or: [{ slug: category }, { name: category }] });
+    if (categoryDoc) filter.categoryId = categoryDoc._id.toHexString();
+  }
+  let rows = await collections.places.find(filter).limit(500).toArray();
+  if (query) {
+    const terms = query.toLowerCase();
+    const matched = [];
+    for (const place of rows) {
+      const address = await collections.addresses.findOne({ placeId: place._id.toHexString() });
+      const placeText = `${place.name} ${place.description || ''} ${(place.alternateNames || []).join(' ')} ${place.features?.join(' ') || ''} ${address?.locality || ''} ${address?.district || ''}`.toLowerCase();
+      let matchedByContent = placeText.includes(terms);
+      if (!matchedByContent) {
+        const reviews = await collections.reviews.find({ placeId: place._id.toHexString(), status: 'published' }).toArray();
+        matchedByContent = reviews.some((review) => `${review.title} ${review.body}`.toLowerCase().includes(terms));
+        if (!matchedByContent) {
+          const comments = await collections.comments.find({ status: 'published' }).toArray();
+          matchedByContent = comments.some((comment) =>
+            `${comment.body}`.toLowerCase().includes(terms)
+            && reviews.some((review) => review._id === comment.reviewId),
+          );
+        }
+      }
+      if (matchedByContent) matched.push(place);
+    }
+    rows = matched;
+  }
+  if (location) {
+    rows = rows.filter((place) => JSON.stringify(place).toLowerCase().includes(location.toLowerCase()));
+  }
+  rows.sort((a, b) => {
+    if (!query) return a.name.localeCompare(b.name);
+    const aName = a.name.toLowerCase() === query.toLowerCase() ? 3 :
+      a.name.toLowerCase().startsWith(query.toLowerCase()) ? 2 :
+        a.name.toLowerCase().includes(query.toLowerCase()) ? 1 : 0;
+    const bName = b.name.toLowerCase() === query.toLowerCase() ? 3 :
+      b.name.toLowerCase().startsWith(query.toLowerCase()) ? 2 :
+        b.name.toLowerCase().includes(query.toLowerCase()) ? 1 : 0;
+    return bName - aName || a.name.localeCompare(b.name);
+  });
+  const totalCount = rows.length;
+  const slice = rows.slice(page * pageSize, (page + 1) * pageSize);
+  res.json({ places: await Promise.all(slice.map(publicPlace)), totalCount });
+});
+
+app.get('/api/suggestions', async (req, res) => {
+  const query = String(req.query.q || '').trim();
+  if (query.length < 2) return res.json([]);
+  const rows = await collections.places.find({
+    status: 'published',
+    $or: [
+      { name: { $regex: query, $options: 'i' } },
+      { alternateNames: { $elemMatch: { $regex: query, $options: 'i' } } },
+    ],
+  }).limit(6).toArray();
+  res.json(await Promise.all(rows.map(publicPlace)));
+});
+
+app.post('/api/place-submissions', requireAuth, async (req, res) => {
+  const role = await roleForUser(req.authUser.id);
+  if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public place contributions.' });
+  const placeData = req.body.placeData || req.body.place_data || {};
+  const reviewData = req.body.reviewData || req.body.review_data || null;
+  const name = String(placeData.name || '').trim();
+  if (name.length < 2) return res.status(400).json({ message: 'Enter a place name.' });
+  const countryCode = String(placeData.country_code || 'RW').trim().toUpperCase();
+  const locality = String(placeData.locality || '').trim();
+  const categoryId = placeData.category_id || null;
+  const duplicateKey = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}:${countryCode}:${locality.toLowerCase()}`;
+  const existingPending = await collections.submissions.findOne({ duplicateKey, status: 'pending' });
+  if (existingPending) return res.status(409).json({ error: 'possible_duplicate_place', message: 'This place is already waiting for moderation.' });
+  const suggestion = {
+    requesterId: req.authUser.id,
+    candidateName: name,
+    categoryId,
+    subcategoryId: placeData.subcategory_id || null,
+    description: String(placeData.description || '').slice(0, 5000),
+    addressLine1: placeData.address_line1 || null,
+    locality: locality || null,
+    district: placeData.district || null,
+    region: placeData.region || null,
+    countryCode,
+    countryName: placeData.country_name || null,
+    latitude: placeData.latitude ? Number(placeData.latitude) : null,
+    longitude: placeData.longitude ? Number(placeData.longitude) : null,
+    websiteUrl: placeData.website_url || null,
+    phone: placeData.phone || null,
+    email: placeData.email || null,
+    evidenceUrl: placeData.evidence_url || null,
+    alternateNames: placeData.alternate_names || [],
+    reviewTitle: reviewData?.title || null,
+    reviewBody: reviewData?.body || null,
+    reviewRating: reviewData?.rating ? Number(reviewData.rating) : null,
+    reviewVisitDate: reviewData?.visit_date || null,
+    reviewVisitPeriod: reviewData?.visit_period || null,
+    reviewCriteria: reviewData?.criteria || {},
+    status: 'pending',
+    duplicateKey,
+    createdAt: new Date(),
+  };
+  const result = await collections.submissions.insertOne(suggestion);
+  await collections.audit.insertOne({
+    actorId: req.authUser.id,
+    action: 'place_suggestion_submitted',
+    entityType: 'place_suggestions',
+    entityId: result.insertedId.toHexString(),
+    reason: 'Community place contribution',
+    createdAt: new Date(),
+  });
+  res.status(201).json({ id: result.insertedId.toHexString() });
+});
+
+app.post('/api/reviews', requireAuth, async (req, res) => {
+  const role = await roleForUser(req.authUser.id);
+  if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public reviews.' });
+  const placeId = String(req.body.placeId || req.body.target_place_id || '');
+  if (!await collections.places.findOne({ _id: toObjectId(placeId), status: 'published' })) {
+    return res.status(404).json({ message: 'Published place not found.' });
+  }
+  const title = String(req.body.reviewTitle || req.body.review_title || '').trim();
+  const body = String(req.body.reviewBody || req.body.review_body || '').trim();
+  const rating = Number(req.body.experienceRating || req.body.experience_rating);
+  if (title.length < 4 || body.length < 30 || rating < 1 || rating > 5) {
+    return res.status(400).json({ message: 'Provide a 4-character title, a 30-character experience and a rating from 1 to 5.' });
+  }
+  const existing = await collections.reviews.findOne({ placeId, authorId: req.authUser.id });
+  if (existing) return res.status(409).json({ message: 'You have already submitted a review for this place.' });
+  const reviewId = randomUUID();
+  await collections.reviews.insertOne({
+    _id: reviewId,
+    placeId,
+    authorId: req.authUser.id,
+    title,
+    body,
+    overallRating: rating,
+    visitDate: req.body.dateVisited || req.body.date_visited || null,
+    visitPeriod: req.body.reviewVisitPeriod || req.body.review_visit_period || null,
+    status: 'pending',
+    helpfulCount: 0,
+    dislikeCount: 0,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  res.status(201).json({ id: reviewId });
+});
+
+app.post('/api/reports', requireAuth, async (req, res) => {
+  const reportId = randomUUID();
+  await collections.reports.insertOne({
+    _id: reportId,
+    reporterId: req.authUser.id,
+    reviewId: req.body.reviewId || null,
+    placeId: req.body.placeId || null,
+    reason: req.body.reason,
+    details: req.body.details || '',
+    status: 'open',
+    createdAt: new Date(),
+  });
+  res.status(201).json({ id: reportId });
+});
+
+app.get('/api/admin/submissions', requireAuth, requireRole('administrator', 'moderator'), async (_req, res) => {
+  const rows = await collections.submissions.find({ status: 'pending' }).sort({ createdAt: 1 }).toArray();
+  res.json(rows.map((row) => ({
+    id: row._id?.toHexString?.() || row._id,
+    candidate_name: row.candidateName,
+    description: row.description,
+    address_line1: row.addressLine1,
+    locality: row.locality,
+    country_code: row.countryCode,
+    country_name: row.countryName,
+    review_title: row.reviewTitle,
+    review_body: row.reviewBody,
+    review_rating: row.reviewRating,
+    status: row.status,
+    created_at: row.createdAt,
+  })));
+});
+
+app.post('/api/admin/submissions/:id/approve', requireAuth, requireRole('administrator', 'moderator'), async (req, res) => {
+  const id = toObjectId(req.params.id);
+  if (!id) return res.status(404).json({ message: 'Submission not found.' });
+  const suggestion = await collections.submissions.findOne({ _id: id, status: 'pending' });
+  if (!suggestion) return res.status(404).json({ message: 'Pending submission not found.' });
+  const placeObjectId = new ObjectId();
+  const placeId = placeObjectId.toHexString();
+  const slug = `${suggestion.candidateName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 130) || 'place'}-${placeId.slice(0, 8)}`;
+  await collections.places.insertOne({
+    _id: placeObjectId,
+    slug,
+    name: suggestion.candidateName,
+    alternateNames: suggestion.alternateNames || [],
+    categoryId: suggestion.categoryId,
+    subcategoryId: suggestion.subcategoryId || null,
+    description: suggestion.description || '',
+    websiteUrl: suggestion.websiteUrl || '',
+    status: 'published',
+    createdBy: suggestion.requesterId,
+    publishedBy: req.authUser.id,
+    verificationStatus: 'unverified',
+    dataSource: 'community_suggestion',
+    features: [],
+    operatingStatus: 'unknown',
+    createdAt: suggestion.createdAt,
+    updatedAt: new Date(),
+  });
+  await collections.addresses.insertOne({
+    placeId,
+    addressLine1: suggestion.addressLine1 || suggestion.locality || suggestion.candidateName,
+    locality: suggestion.locality || '',
+    district: suggestion.district || '',
+    region: suggestion.region || '',
+    countryCode: suggestion.countryCode,
+    countryName: suggestion.countryName || '',
+    latitude: suggestion.latitude ?? null,
+    longitude: suggestion.longitude ?? null,
+  });
+  let reviewId = null;
+  if (suggestion.reviewTitle) {
+    reviewId = randomUUID();
+    await collections.reviews.insertOne({
+      _id: reviewId,
+      placeId,
+      authorId: suggestion.requesterId,
+      title: suggestion.reviewTitle,
+      body: suggestion.reviewBody,
+      overallRating: suggestion.reviewRating,
+      visitDate: suggestion.reviewVisitDate || null,
+      visitPeriod: suggestion.reviewVisitPeriod || null,
+      status: 'pending',
+      helpfulCount: 0,
+      dislikeCount: 0,
+      originSuggestionId: suggestion._id.toHexString(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+  }
+  await collections.submissions.updateOne({ _id: id }, {
+    $set: {
+      status: 'accepted',
+      createdPlaceId: placeId,
+      linkedReviewId: reviewId,
+      reviewedBy: req.authUser.id,
+      reviewedAt: new Date(),
+    },
+  });
+  await collections.audit.insertOne({
+    actorId: req.authUser.id,
+    action: 'place_suggestion_accepted',
+    entityType: 'place_suggestions',
+    entityId: id.toHexString(),
+    reason: 'Approved through Mongo moderation workflow',
+    createdAt: new Date(),
+  });
+  res.json({ placeId, reviewId, status: 'accepted' });
+});
+
+app.post('/api/admin/submissions/:id/reject', requireAuth, requireRole('administrator', 'moderator'), async (req, res) => {
+  const id = toObjectId(req.params.id);
+  if (!id) return res.status(404).json({ message: 'Submission not found.' });
+  const reason = String(req.body.reason || '').trim();
+  if (reason.length < 10) return res.status(400).json({ message: 'Record a moderation reason of at least 10 characters.' });
+  const result = await collections.submissions.updateOne({ _id: id, status: 'pending' }, {
+    $set: { status: 'rejected', reviewedBy: req.authUser.id, reviewedAt: new Date(), reviewNote: reason },
+  });
+  if (!result.matchedCount) return res.status(404).json({ message: 'Pending submission not found.' });
+  await collections.audit.insertOne({
+    actorId: req.authUser.id,
+    action: 'place_suggestion_rejected',
+    entityType: 'place_suggestions',
+    entityId: id.toHexString(),
+    reason,
+    createdAt: new Date(),
+  });
+  res.json({ status: 'rejected' });
+});
+
+app.post('/api/admin/reviews/:id/publish', requireAuth, requireRole('administrator', 'moderator'), async (req, res) => {
+  const reason = String(req.body.reason || '').trim();
+  if (reason.length < 10) return res.status(400).json({ message: 'Record a moderation reason of at least 10 characters.' });
+  const review = await collections.reviews.findOne({ _id: req.params.id, status: 'pending' });
+  if (!review) return res.status(404).json({ message: 'Pending review not found.' });
+  await collections.reviews.updateOne({ _id: review._id }, {
+    $set: { status: 'published', moderatedBy: req.authUser.id, publishedAt: new Date(), updatedAt: new Date(), moderationNote: reason },
+  });
+  await collections.audit.insertOne({
+    actorId: req.authUser.id,
+    action: 'review_published',
+    entityType: 'reviews',
+    entityId: review._id,
+    reason,
+    createdAt: new Date(),
+  });
+  res.json({ status: 'published' });
+});
+
+app.post('/api/rpc/:name', async (req, res) => {
+  const name = req.params.name;
+  req.authUser = getUserFromRequest(req);
+  const publicRpcNames = new Set([
+    'find_place_duplicates',
+    'search_places',
+    'search_place_review_matches',
+    'suggest_places',
+    'is_place_open',
+    'get_contributor_stats',
+    'get_public_profile_location',
+  ]);
+  if (!req.authUser && !publicRpcNames.has(name)) {
+    return res.status(401).json({ message: 'Sign in to continue.' });
+  }
+  if (name === 'update_community_guidelines') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    const body = String(req.body.guideline_body || '').trim();
+    const reason = String(req.body.change_reason || '').trim();
+    if (body.length < 20 || reason.length < 10) return res.status(400).json({ message: 'Provide guideline text and a reason of at least 10 characters.' });
+    const current = await collections.guidelines.findOne({ status: 'published' }, { sort: { version: -1 } });
+    const version = (current?.version || 0) + 1;
+    await collections.guidelines.updateMany({ status: 'published' }, { $set: { status: 'archived' } });
+    await collections.guidelines.insertOne({ _id: String(version), body, version, status: 'published', changedBy: req.authUser.id, reason, createdAt: new Date(), updatedAt: new Date() });
+    await collections.guidelineHistory.insertOne({ _id: randomUUID(), version, changedBy: req.authUser.id, reason, createdAt: new Date() });
+    return res.json(true);
+  }
+  if (name === 'get_admin_dashboard_metrics') {
+    const role = await roleForUser(req.authUser.id);
+    if (role !== 'administrator') return res.status(403).json({ message: 'Administrator access required.' });
+    return res.json({
+      published_places: await collections.places.countDocuments({ status: 'published' }),
+      pending_place_suggestions: await collections.submissions.countDocuments({ status: 'pending' }),
+      published_reviews: await collections.reviews.countDocuments({ status: 'published' }),
+      pending_reviews: await collections.reviews.countDocuments({ status: 'pending' }),
+      open_reports: await collections.reports.countDocuments({ status: 'open' }),
+      accounts: await collections.users.countDocuments(),
+      new_accounts_30d: await collections.users.countDocuments({ createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }),
+      active_contributors_30d: await collections.reviews.distinct('authorId', { createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }).then((ids) => ids.length),
+      reviews_submitted_30d: await collections.reviews.countDocuments({ createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }),
+      reports_awaiting_review: await collections.reports.countDocuments({ status: 'open' }),
+      suspicious_activity_alerts: await collections.reports.countDocuments({ reason: { $in: ['fake_or_suspicious', 'misleading_photograph', 'impersonation'] }, status: 'open' }),
+      median_moderation_response_hours: null,
+    });
+  }
+  if (name === 'has_voted_on_review') {
+    const voted = await db.collection('review_votes').findOne({
+      reviewId: req.body.target_review_id,
+      userId: req.authUser.id,
+    });
+    return res.json(Boolean(voted));
+  }
+  if (name === 'get_review_vote') {
+    if (!req.authUser) return res.status(401).json({ message: 'Sign in to continue.' });
+    const voted = await collections.reviewVotes.findOne({
+      reviewId: String(req.body.target_review_id || ''),
+      userId: req.authUser.id,
+    });
+    return res.json(voted ? (voted.vote || 'like') : null);
+  }
+  if (name === 'set_review_vote') {
+    if (!req.authUser) return res.status(401).json({ message: 'Sign in to continue.' });
+    const reviewId = String(req.body.target_review_id || '');
+    const targetVote = req.body.target_vote;
+    if (targetVote !== null && !['like', 'dislike'].includes(targetVote)) {
+      return res.status(400).json({ message: 'Choose like, dislike, or clear your reaction.' });
+    }
+    const review = await collections.reviews.findOne({ _id: reviewId, status: 'published' });
+    if (!review) return res.status(404).json({ message: 'Published review not found.' });
+    if (review.authorId === req.authUser.id) return res.status(403).json({ message: 'You cannot react to your own review.' });
+    if (targetVote === null) {
+      await collections.reviewVotes.deleteOne({ reviewId, userId: req.authUser.id });
+    } else {
+      await collections.reviewVotes.updateOne(
+        { reviewId, userId: req.authUser.id },
+        {
+          $set: { vote: targetVote },
+          $setOnInsert: { reviewId, userId: req.authUser.id, createdAt: new Date() },
+        },
+        { upsert: true },
+      );
+    }
+    const counts = await syncReviewVoteCounts(reviewId);
+    return res.json({ vote_type: targetVote, ...counts });
+  }
+  if (name === 'decide_comment') {
+    const role = await roleForUser(req.authUser.id);
+    if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+    const decision = req.body.decision;
+    const reason = String(req.body.decision_reason || '').trim();
+    if (!['publish', 'remove'].includes(decision) || reason.length < 10) {
+      return res.status(400).json({ message: 'Choose a valid comment decision and provide a reason of at least 10 characters.' });
+    }
+    const commentId = String(req.body.target_comment_id || '');
+    const comment = await collections.comments.findOne({ _id: commentId, status: 'pending' });
+    if (!comment) return res.status(404).json({ message: 'Pending comment not found.' });
+    if (decision === 'publish' && !await collections.reviews.findOne({ _id: comment.reviewId, status: 'published' })) {
+      return res.status(409).json({ message: 'Comments can only be published on a published review.' });
+    }
+    if (decision === 'publish' && comment.parentId && !await collections.comments.findOne({
+      _id: comment.parentId,
+      reviewId: comment.reviewId,
+      status: 'published',
+    })) {
+      return res.status(409).json({ message: 'Replies can only be published while their parent comment is public.' });
+    }
+    const reviewedAt = new Date();
+    const status = decision === 'publish' ? 'published' : 'removed';
+    const result = await collections.comments.updateOne({ _id: comment._id, status: 'pending' }, {
+      $set: {
+        status,
+        moderatedBy: req.authUser.id,
+        moderatedAt: reviewedAt,
+        moderationNote: reason,
+        updatedAt: reviewedAt,
+      },
+    });
+    if (!result.modifiedCount) return res.status(409).json({ message: 'This comment has already been moderated.' });
+    await collections.audit.insertOne({
+      actorId: req.authUser.id,
+      action: decision === 'publish' ? 'comment_published' : 'comment_removed',
+      entityType: 'comments',
+      entityId: comment._id,
+      reason,
+      createdAt: reviewedAt,
+    });
+    return res.json({ status });
+  }
+  if (name === 'edit_review') {
+    const review = await collections.reviews.findOne({ _id: req.body.target_review_id, authorId: req.authUser.id });
+    if (!review) return res.status(403).json({ message: 'You can only edit your own review.' });
+    await collections.reviews.updateOne({ _id: review._id }, {
+      $set: {
+        title: String(req.body.review_title || '').trim(),
+        body: String(req.body.review_body || '').trim(),
+        overallRating: Number(req.body.experience_rating),
+        visitDate: req.body.date_visited || null,
+        visitPeriod: req.body.review_visit_period || null,
+        status: 'pending',
+        editedAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    return res.json(true);
+  }
+  if (name === 'delete_own_review') {
+    const review = await collections.reviews.findOne({ _id: req.body.target_review_id, authorId: req.authUser.id });
+    if (!review) return res.status(403).json({ message: 'You can only delete your own review.' });
+    await collections.reviews.deleteOne({ _id: review._id });
+    return res.json([]);
+  }
+  if (name === 'get_contributor_stats') {
+    const userId = req.body.target_user_id;
+    const profile = await collections.profiles.findOne({ _id: userId });
+    if (!profile?.isPublic) return res.json(null);
+    const reviews = await collections.reviews.find({ authorId: userId, status: 'published' }).toArray();
+    return res.json({
+      review_count: reviews.length,
+      places_reviewed: new Set(reviews.map((review) => review.placeId)).size,
+      helpful_contributions: reviews.reduce((total, review) => total + (review.helpfulCount || 0), 0),
+      followers_count: 0,
+      following_count: 0,
+    });
+  }
+  if (name === 'get_public_profile_location') {
+    const profile = await collections.profiles.findOne({ _id: req.body.target_user_id });
+    if (!profile?.isPublic || !profile.showLocation) return res.json(null);
+    return res.json(profile.generalLocation || null);
+  }
+  if (name === 'update_own_profile_settings') {
+    await collections.profiles.updateOne({ _id: req.authUser.id }, {
+      $set: {
+        displayName: req.body.display_name,
+        handle: req.body.handle,
+        bio: req.body.bio || '',
+        isPublic: Boolean(req.body.is_public),
+      },
+    });
+    return res.json(true);
+  }
+  if (name === 'is_place_open') {
+    return res.json(false);
+  }
+  if (name === 'find_place_duplicates') {
+    const nameText = String(req.body.candidate_name || '').trim();
+    const countryCode = String(req.body.candidate_country_code || '').trim().toUpperCase();
+    const locality = String(req.body.candidate_locality || '').trim();
+    if (nameText.length < 2) return res.json([]);
+    const rows = await collections.places.find({ status: 'published' }).limit(200).toArray();
+    const duplicates = [];
+    for (const place of rows) {
+      const address = await collections.addresses.findOne({ placeId: place._id.toHexString() });
+      const nameDistance = nameText.toLowerCase() === place.name.toLowerCase();
+      const partial = place.name.toLowerCase().includes(nameText.toLowerCase())
+        || nameText.toLowerCase().includes(place.name.toLowerCase());
+      if (nameDistance || (partial && (!locality || address?.locality?.toLowerCase() === locality.toLowerCase()))) {
+        const normalized = await publicPlace(place);
+        duplicates.push({
+          id: normalized.id,
+          slug: normalized.slug,
+          name: normalized.name,
+          category_name: normalized.category?.[0]?.name || '',
+          locality: address?.locality || '',
+          region: address?.region || '',
+          country_name: address?.countryName || '',
+        });
+      }
+    }
+    return res.json(duplicates.slice(0, Number(req.body.max_results || 5)));
+  }
+  if (name === 'search_places') {
+    const query = String(req.body.search_query || '').trim();
+    const filters = req.body.filters || {};
+    const pageSize = Math.min(50, Number(req.body.page_size || 20));
+    const pageOffset = Number(req.body.page_offset || 0);
+    let rows = await collections.places.find({ status: 'published' }).limit(500).toArray();
+    const selected = [];
+    for (const place of rows) {
+      const address = await collections.addresses.findOne({ placeId: place._id.toHexString() });
+      const category = await collections.categories.findOne({ _id: toObjectId(place.categoryId) });
+      const subcategory = place.subcategoryId ? await collections.categories.findOne({ _id: toObjectId(place.subcategoryId) }) : null;
+      const searchText = `${place.name} ${place.description || ''} ${(place.alternateNames || []).join(' ')} ${place.features?.join(' ') || ''} ${address?.locality || ''} ${address?.district || ''} ${address?.countryName || ''}`.toLowerCase();
+      let contentMatch = false;
+      if (query) {
+        contentMatch = searchText.includes(query.toLowerCase());
+        if (!contentMatch) {
+          const reviews = await collections.reviews.find({ placeId: place._id.toHexString(), status: 'published' }).toArray();
+          contentMatch = reviews.some((review) => `${review.title} ${review.body}`.toLowerCase().includes(query.toLowerCase()));
+          if (!contentMatch) {
+            const comments = await collections.comments.find({ status: 'published' }).toArray();
+            contentMatch = comments.some((comment) =>
+              comment.body.toLowerCase().includes(query.toLowerCase())
+              && reviews.some((review) => review._id === comment.reviewId),
+            );
+          }
+        }
+      }
+      if (query && !contentMatch) continue;
+      if (filters.category && category?.slug !== filters.category && subcategory?.slug !== filters.category) continue;
+      if (filters.location) {
+        const locationText = `${address?.neighbourhood || ''} ${address?.locality || ''} ${address?.district || ''} ${address?.region || ''}`.toLowerCase();
+        if (!locationText.includes(String(filters.location).toLowerCase())) continue;
+      }
+      if (filters.country) {
+        const countryText = `${address?.countryCode || ''} ${address?.countryName || ''}`.toLowerCase();
+        if (!countryText.includes(String(filters.country).toLowerCase())) continue;
+      }
+      const normalized = await publicPlace(place);
+      selected.push({
+        id: normalized.id,
+        slug: normalized.slug,
+        name: normalized.name,
+        description: normalized.description,
+        website_url: normalized.website_url,
+        category_id: normalized.category_id,
+        category_slug: category?.slug || '',
+        category_name: category?.name || '',
+        subcategory_id: place.subcategoryId || null,
+        subcategory_slug: subcategory?.slug || '',
+        subcategory_name: subcategory?.name || '',
+        country_code: address?.countryCode || '',
+        country_name: address?.countryName || '',
+        region: address?.region || '',
+        district: address?.district || '',
+        locality: address?.locality || '',
+        neighbourhood: address?.neighbourhood || '',
+        address_line1: address?.addressLine1 || '',
+        address_line2: address?.addressLine2 || '',
+        postal_code: address?.postalCode || '',
+        time_zone: address?.timeZone || '',
+        latitude: address?.latitude ?? null,
+        longitude: address?.longitude ?? null,
+        contacts: normalized.contacts,
+        opening_hours: normalized.opening_hours,
+        cover_image_url: normalized.cover_image_url,
+        photos: normalized.photos,
+        average_rating: normalized.averageRating,
+        review_count: normalized.reviewCount,
+        rating_distribution: {},
+        last_reviewed_at: normalized.lastReviewedAt || null,
+        price_level: normalized.price_level,
+        features: normalized.features,
+        operating_status: normalized.operating_status,
+        verification_status: normalized.verification_status,
+        data_source: normalized.data_source,
+        data_source_url: normalized.data_source_url,
+        created_at: normalized.created_at,
+        updated_at: normalized.updated_at,
+        distance_km: null,
+        total_count: 0,
+        search_match: null,
+      });
+    }
+    selected.sort((a, b) => {
+      if (!query) return a.name.localeCompare(b.name);
+      const exactA = a.name.toLowerCase() === query.toLowerCase();
+      const exactB = b.name.toLowerCase() === query.toLowerCase();
+      if (exactA !== exactB) return exactA ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    const totalCount = selected.length;
+    const slice = selected.slice(pageOffset, pageOffset + pageSize).map((row) => ({ ...row, total_count: totalCount }));
+    return res.json(slice);
+  }
+  if (name === 'search_place_review_matches') {
+    const placeIds = Array.isArray(req.body.target_place_ids) ? req.body.target_place_ids : [];
+    const query = String(req.body.search_query || '').trim().toLowerCase();
+    const matches = [];
+    for (const placeId of placeIds) {
+      const reviews = await collections.reviews.find({ placeId, status: 'published' }).toArray();
+      for (const review of reviews) {
+        if (`${review.title} ${review.body}`.toLowerCase().includes(query)) {
+          matches.push({
+            place_id: placeId,
+            match_type: 'review',
+            excerpt: `${review.body}`.replace(/\s+/g, ' ').slice(0, 180),
+          });
+          break;
+        }
+        const comments = await collections.comments.find({ reviewId: review._id, status: 'published' }).toArray();
+        const comment = comments.find((item) => item.body.toLowerCase().includes(query));
+        if (comment) {
+          matches.push({
+            place_id: placeId,
+            match_type: 'comment',
+            excerpt: comment.body.replace(/\s+/g, ' ').slice(0, 180),
+          });
+          break;
+        }
+      }
+    }
+    return res.json(matches);
+  }
+  if (name === 'suggest_places') {
+    const query = String(req.body.search_query || '').trim();
+    if (query.length < 2) return res.json([]);
+    const rows = await collections.places.find({
+      status: 'published',
+      $or: [
+        { name: { $regex: query, $options: 'i' } },
+        { alternateNames: { $elemMatch: { $regex: query, $options: 'i' } } },
+      ],
+    }).limit(Number(req.body.max_results || 6)).toArray();
+    const suggestions = [];
+    for (const place of rows) {
+      const address = await collections.addresses.findOne({ placeId: place._id.toHexString() });
+      const category = await collections.categories.findOne({ _id: toObjectId(place.categoryId) });
+      const subcategory = place.subcategoryId ? await collections.categories.findOne({ _id: toObjectId(place.subcategoryId) }) : null;
+      suggestions.push({
+        id: place._id.toHexString(),
+        slug: place.slug,
+        name: place.name,
+        category_name: category?.name || '',
+        subcategory_name: subcategory?.name || '',
+        locality: address?.locality || '',
+        district: address?.district || '',
+        region: address?.region || '',
+        country_name: address?.countryName || '',
+      });
+    }
+    return res.json(suggestions);
+  }
+  if (name === 'submit_place_contribution') {
+    req.body = {
+      placeData: req.body.place_data || req.body.placeData,
+      reviewData: req.body.review_data || req.body.reviewData,
+    };
+    const role = await roleForUser(req.authUser.id);
+    if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public place contributions.' });
+    const placeData = req.body.placeData || {};
+    const reviewData = req.body.reviewData || null;
+    const nameText = String(placeData.name || '').trim();
+    if (nameText.length < 2) return res.status(400).json({ message: 'Enter a place name.' });
+    const countryCode = String(placeData.country_code || 'RW').trim().toUpperCase();
+    const locality = String(placeData.locality || '').trim();
+    const duplicateKey = `${nameText.toLowerCase().replace(/[^a-z0-9]+/g, '-')}:${countryCode}:${locality.toLowerCase()}`;
+    if (await collections.submissions.findOne({ duplicateKey, status: 'pending' })) {
+      return res.status(409).json({ message: 'This place is already waiting for moderation.' });
+    }
+    const result = await collections.submissions.insertOne({
+      requesterId: req.authUser.id,
+      candidateName: nameText,
+      categoryId: placeData.category_id || null,
+      subcategoryId: placeData.subcategory_id || null,
+      description: String(placeData.description || '').slice(0, 5000),
+      addressLine1: placeData.address_line1 || null,
+      locality: locality || null,
+      district: placeData.district || null,
+      region: placeData.region || null,
+      countryCode,
+      countryName: placeData.country_name || null,
+      latitude: placeData.latitude == null ? null : Number(placeData.latitude),
+      longitude: placeData.longitude == null ? null : Number(placeData.longitude),
+      websiteUrl: placeData.website_url || null,
+      phone: placeData.phone || null,
+      email: placeData.email || null,
+      evidenceUrl: placeData.evidence_url || null,
+      alternateNames: placeData.alternate_names || [],
+      reviewTitle: reviewData?.title || null,
+      reviewBody: reviewData?.body || null,
+      reviewRating: reviewData?.rating ? Number(reviewData.rating) : null,
+      reviewVisitDate: reviewData?.visit_date || null,
+      reviewVisitPeriod: reviewData?.visit_period || null,
+      reviewCriteria: reviewData?.criteria || {},
+      status: 'pending',
+      duplicateKey,
+      createdAt: new Date(),
+    });
+    return res.status(201).json(result.insertedId.toHexString());
+  }
+  if (name === 'submit_review') {
+    const placeId = String(req.body.target_place_id || '');
+    const role = await roleForUser(req.authUser.id);
+    if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public reviews.' });
+    if (!await collections.places.findOne({ _id: toObjectId(placeId), status: 'published' })) {
+      return res.status(404).json({ message: 'Published place not found.' });
+    }
+    const title = String(req.body.review_title || '').trim();
+    const body = String(req.body.review_body || '').trim();
+    const rating = Number(req.body.experience_rating);
+    if (title.length < 4 || body.length < 30 || rating < 1 || rating > 5) {
+      return res.status(400).json({ message: 'Provide valid title, experience and rating values.' });
+    }
+    if (await collections.reviews.findOne({ placeId, authorId: req.authUser.id })) {
+      return res.status(409).json({ message: 'You have already submitted a review for this place.' });
+    }
+    const reviewId = randomUUID();
+    await collections.reviews.insertOne({
+      _id: reviewId,
+      placeId,
+      authorId: req.authUser.id,
+      title,
+      body,
+      overallRating: rating,
+      visitDate: req.body.date_visited || null,
+      visitPeriod: req.body.review_visit_period || null,
+      status: 'pending',
+      helpfulCount: 0,
+      dislikeCount: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    return res.status(201).json(reviewId);
+  }
+  if (name === 'record_review_decision') {
+    const role = await roleForUser(req.authUser.id);
+    if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+    const decision = req.body.decision;
+    const reason = String(req.body.decision_reason || '').trim();
+    const policyViolation = req.body.policy_violation;
+    if (!['publish', 'remove'].includes(decision) || reason.length < 10
+      || (decision === 'remove' && !reviewPolicyViolations.has(policyViolation))) {
+      return res.status(400).json({ message: 'Choose a valid review decision and provide a reason of at least 10 characters.' });
+    }
+    const review = await collections.reviews.findOne({ _id: req.body.target_review_id, status: 'pending' });
+    if (!review) return res.status(404).json({ message: 'Pending review not found.' });
+    const status = decision === 'publish' ? 'published' : 'rejected';
+    const reviewedAt = new Date();
+    await collections.reviews.updateOne({ _id: review._id, status: 'pending' }, {
+      $set: {
+        status,
+        moderatedBy: req.authUser.id,
+        publishedAt: decision === 'publish' ? reviewedAt : null,
+        updatedAt: reviewedAt,
+        moderationNote: reason,
+        policyViolation: decision === 'remove' ? policyViolation : null,
+      },
+    });
+    await collections.reviewMedia.updateMany(
+      { reviewId: review._id, status: 'pending' },
+      { $set: { status: decision === 'publish' ? 'published' : 'hidden' } },
+    );
+    await collections.audit.insertOne({
+      actorId: req.authUser.id,
+      action: decision === 'publish' ? 'review_published' : 'review_rejected',
+      entityType: 'reviews',
+      entityId: String(review._id),
+      reason,
+      policyViolation: decision === 'remove' ? policyViolation : null,
+      createdAt: reviewedAt,
+    });
+    return res.json({ status });
+  }
+  if (name === 'decide_listing_submission') {
+    const role = await roleForUser(req.authUser.id);
+    if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+    if (req.body.submission_type !== 'place_suggestion') {
+      return res.status(400).json({ message: 'This listing type is not supported by the Mongo moderation backend.' });
+    }
+    const decision = req.body.decision;
+    const reason = String(req.body.decision_reason || '').trim();
+    if (!['accepted', 'rejected'].includes(decision) || reason.length < 10) {
+      return res.status(400).json({ message: 'Choose a valid listing decision and provide a reason of at least 10 characters.' });
+    }
+    const submissionId = toObjectId(req.body.submission_id);
+    const suggestion = submissionId ? await collections.submissions.findOne({ _id: submissionId, status: 'pending' }) : null;
+    if (!suggestion) return res.status(404).json({ message: 'Pending place contribution not found.' });
+    const reviewedAt = new Date();
+    let placeId = null;
+    let reviewId = null;
+    if (decision === 'accepted') {
+      const placeObjectId = new ObjectId();
+      placeId = placeObjectId.toHexString();
+      const slug = `${suggestion.candidateName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 130) || 'place'}-${placeId.slice(0, 8)}`;
+      await collections.places.insertOne({
+        _id: placeObjectId,
+        slug,
+        name: suggestion.candidateName,
+        alternateNames: suggestion.alternateNames || [],
+        categoryId: suggestion.categoryId,
+        subcategoryId: suggestion.subcategoryId || null,
+        description: suggestion.description || '',
+        websiteUrl: suggestion.websiteUrl || '',
+        status: 'published',
+        createdBy: suggestion.requesterId,
+        publishedBy: req.authUser.id,
+        verificationStatus: 'unverified',
+        dataSource: 'community_suggestion',
+        dataSourceUrl: suggestion.evidenceUrl || suggestion.websiteUrl || '',
+        features: [],
+        operatingStatus: 'unknown',
+        createdAt: suggestion.createdAt,
+        updatedAt: reviewedAt,
+      });
+      await collections.addresses.insertOne({
+        placeId,
+        addressLine1: suggestion.addressLine1 || suggestion.locality || suggestion.candidateName,
+        locality: suggestion.locality || '',
+        district: suggestion.district || '',
+        region: suggestion.region || '',
+        countryCode: suggestion.countryCode,
+        countryName: suggestion.countryName || '',
+        latitude: suggestion.latitude ?? null,
+        longitude: suggestion.longitude ?? null,
+      });
+      const photos = await collections.suggestionMedia.find({ suggestionId: suggestion._id, status: 'pending' }).toArray();
+      for (const [index, photo] of photos.entries()) {
+        await collections.media.insertOne({
+          _id: randomUUID(),
+          placeId,
+          objectPath: photo.objectPath,
+          altText: photo.altText,
+          mimeType: photo.mimeType,
+          status: 'published',
+          isCover: index === 0,
+          createdBy: suggestion.requesterId,
+          createdAt: photo.createdAt,
+        });
+      }
+      await collections.suggestionMedia.updateMany(
+        { suggestionId: suggestion._id, status: 'pending' },
+        { $set: { status: 'published' } },
+      );
+      if (suggestion.reviewTitle) {
+        reviewId = randomUUID();
+        await collections.reviews.insertOne({
+          _id: reviewId,
+          placeId,
+          authorId: suggestion.requesterId,
+          title: suggestion.reviewTitle,
+          body: suggestion.reviewBody,
+          overallRating: suggestion.reviewRating,
+          visitDate: suggestion.reviewVisitDate || null,
+          visitPeriod: suggestion.reviewVisitPeriod || null,
+          status: 'pending',
+          helpfulCount: 0,
+          dislikeCount: 0,
+          originSuggestionId: suggestion._id.toHexString(),
+          createdAt: reviewedAt,
+          updatedAt: reviewedAt,
+        });
+      }
+    } else {
+      await collections.suggestionMedia.updateMany(
+        { suggestionId: suggestion._id, status: 'pending' },
+        { $set: { status: 'rejected' } },
+      );
+    }
+    await collections.submissions.updateOne({ _id: suggestion._id, status: 'pending' }, {
+      $set: {
+        status: decision,
+        createdPlaceId: placeId,
+        linkedReviewId: reviewId,
+        reviewedBy: req.authUser.id,
+        reviewedAt,
+        reviewNote: reason,
+      },
+    });
+    await collections.audit.insertOne({
+      actorId: req.authUser.id,
+      action: decision === 'accepted' ? 'place_suggestion_accepted' : 'place_suggestion_rejected',
+      entityType: 'place_suggestions',
+      entityId: suggestion._id.toHexString(),
+      reason,
+      createdAt: reviewedAt,
+    });
+    return res.json({ status: decision, placeId, reviewId });
+  }
+  return res.status(404).json({ message: `RPC ${name} is not available in the Mongo backend.` });
+});
+
+app.post('/api/data/query', async (req, res) => {
+  const { table, operation = 'select', filters = {}, payload = null, order = null, range = null } = req.body || {};
+  const user = getUserFromRequest(req);
+  try {
+    if (operation === 'upsert') {
+      if (!user) return res.status(401).json({ message: 'Sign in to continue.' });
+      if (table === 'notification_preferences') {
+        await collections.notificationPreferences.updateOne(
+          { userId: payload.user_id || user.id },
+          { $set: { ...payload, userId: payload.user_id || user.id, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+          { upsert: true },
+        );
+        return res.json({ data: [payload], error: null });
+      }
+      return res.status(400).json({ message: `Upsert for ${table} is not available in the Mongo backend.` });
+    }
+    if (operation === 'insert') {
+      if (!user) return res.status(401).json({ message: 'Sign in to continue.' });
+      if (table === 'review_media') {
+        const review = await collections.reviews.findOne({ _id: String(payload.review_id), authorId: user.id });
+        const upload = await ownedUpload(payload.object_path, user.id, 'review-media');
+        const byteSize = Number(payload.byte_size);
+        if (!review || review.status !== 'pending') return res.status(403).json({ message: 'Photos can only be attached to your pending review.' });
+        if (!upload || !allowedImageTypes.has(payload.mime_type) || upload.mimeType !== payload.mime_type
+          || byteSize !== upload.byteSize || byteSize < 1 || byteSize > 8 * 1024 * 1024) {
+          return res.status(400).json({ message: 'Choose a valid JPG, PNG or WebP photo smaller than 8 MB.' });
+        }
+        if (await collections.reviewMedia.countDocuments({ reviewId: review._id }) >= 5) {
+          return res.status(400).json({ message: 'A review can have no more than five photos.' });
+        }
+        await collections.reviewMedia.insertOne({
+          _id: randomUUID(),
+          reviewId: review._id,
+          uploadedBy: user.id,
+          objectPath: payload.object_path,
+          mimeType: payload.mime_type,
+          byteSize,
+          status: 'pending',
+          createdAt: new Date(),
+        });
+      } else if (table === 'place_suggestion_media') {
+        const suggestionId = toObjectId(payload.suggestion_id);
+        const suggestion = suggestionId ? await collections.submissions.findOne({
+          _id: suggestionId,
+          requesterId: user.id,
+          status: 'pending',
+        }) : null;
+        const upload = await ownedUpload(payload.object_path, user.id, 'place-media');
+        const byteSize = Number(payload.byte_size);
+        const altText = String(payload.alt_text || '').trim();
+        if (!suggestion) return res.status(403).json({ message: 'Photos can only be added to your pending place suggestion.' });
+        if (!upload || !allowedImageTypes.has(payload.mime_type) || upload.mimeType !== payload.mime_type
+          || byteSize !== upload.byteSize || byteSize < 1 || byteSize > 15 * 1024 * 1024
+          || altText.length < 4 || altText.length > 240) {
+          return res.status(400).json({ message: 'Choose a valid JPG, PNG or WebP photo and provide a short description.' });
+        }
+        if (await collections.suggestionMedia.countDocuments({ suggestionId: suggestion._id, status: 'pending' }) >= 5) {
+          return res.status(400).json({ message: 'A place contribution can have no more than five photos.' });
+        }
+        await collections.suggestionMedia.insertOne({
+          _id: randomUUID(),
+          suggestionId: suggestion._id,
+          uploadedBy: user.id,
+          objectPath: payload.object_path,
+          mimeType: payload.mime_type,
+          byteSize,
+          altText,
+          status: 'pending',
+          createdAt: new Date(),
+        });
+      } else if (table === 'saved_places') {
+        await collections.saved.updateOne(
+          { userId: user.id, placeId: payload.place_id },
+          {
+            $setOnInsert: { userId: user.id, placeId: payload.place_id, createdAt: new Date() },
+            $set: { privateNote: payload.private_note || '' },
+          },
+          { upsert: true },
+        );
+      } else if (table === 'place_suggestions') {
+        return res.status(400).json({ message: 'Use place submission API for community listings.' });
+      } else if (table === 'reports') {
+        await collections.reports.insertOne({
+          _id: randomUUID(),
+          reporterId: user.id,
+          reviewId: payload.review_id || null,
+          placeId: payload.place_id || null,
+          reason: payload.reason,
+          details: payload.details || '',
+          status: 'open',
+          createdAt: new Date(),
+        });
+      } else if (table === 'comments') {
+        const reviewId = String(payload.review_id || '');
+        const parentId = payload.parent_id ? String(payload.parent_id) : null;
+        const body = String(payload.body || '').trim();
+        if (body.length < 2 || body.length > 1000) {
+          return res.status(400).json({ message: 'Comments must contain between 2 and 1000 characters.' });
+        }
+        const review = await collections.reviews.findOne({ _id: reviewId, status: 'published' });
+        if (!review) return res.status(404).json({ message: 'Published review not found.' });
+        if (parentId) {
+          let parent = await collections.comments.findOne({
+            _id: parentId,
+            reviewId,
+            status: 'published',
+          });
+          if (!parent) return res.status(400).json({ message: 'Replies must be attached to a published comment on this review.' });
+          const visited = new Set();
+          let parentDepth = 0;
+          while (parent) {
+            if (visited.has(parent._id)) return res.status(400).json({ message: 'This discussion thread is invalid.' });
+            visited.add(parent._id);
+            parentDepth += 1;
+            if (!parent.parentId) break;
+            parent = await collections.comments.findOne({
+              _id: parent.parentId,
+              reviewId,
+              status: 'published',
+            });
+            if (!parent) return res.status(400).json({ message: 'Replies must stay inside a published discussion thread.' });
+          }
+          if (parentDepth >= 8) return res.status(400).json({ message: 'This discussion has reached its reply-depth limit.' });
+        }
+        await collections.comments.insertOne({
+          _id: randomUUID(),
+          reviewId,
+          parentId,
+          authorId: user.id,
+          body,
+          status: 'pending',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+      } else if (table === 'review_votes') {
+        const result = await collections.reviewVotes.updateOne(
+          { reviewId: payload.review_id, userId: user.id },
+          { $setOnInsert: { reviewId: payload.review_id, userId: user.id, vote: 'like', createdAt: new Date() } },
+          { upsert: true },
+        );
+        if (result.upsertedCount) await syncReviewVoteCounts(String(payload.review_id));
+      } else if (table === 'collections') {
+        const result = await collections.collections.insertOne({
+          userId: user.id,
+          name: payload.name,
+          description: payload.description || '',
+          isPublic: Boolean(payload.is_public),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+        payload.id = result.insertedId.toHexString();
+      } else if (table === 'profiles') {
+        await collections.profiles.updateOne({ _id: user.id }, { $set: profileUpdates(payload) }, { upsert: false });
+      } else {
+        return res.status(400).json({ message: `Insert for ${table} is not available in the Mongo backend.` });
+      }
+      return res.json({ data: payload ? [payload] : [], error: null });
+    }
+
+    if (operation === 'delete') {
+      if (!user) return res.status(401).json({ message: 'Sign in to continue.' });
+      if (table === 'saved_places') {
+        await collections.saved.deleteOne({ userId: user.id, placeId: filters.place_id });
+      } else if (table === 'collections') {
+        await collections.collections.deleteOne({ _id: toObjectId(filters.id), userId: user.id });
+      } else if (table === 'comments') {
+        await collections.comments.deleteOne({ _id: filters.id, authorId: user.id });
+      } else if (table === 'review_votes') {
+        const result = await collections.reviewVotes.deleteOne({ reviewId: filters.review_id, userId: user.id });
+        if (result.deletedCount) await syncReviewVoteCounts(String(filters.review_id));
+      } else {
+        return res.status(400).json({ message: `Delete for ${table} is not available in the Mongo backend.` });
+      }
+      return res.json({ data: [], error: null });
+    }
+
+    if (operation === 'update') {
+      if (!user) return res.status(401).json({ message: 'Sign in to continue.' });
+      if (table === 'profiles') {
+        await collections.profiles.updateOne({ _id: user.id }, { $set: profileUpdates(payload) });
+      } else if (table === 'saved_places') {
+        await collections.saved.updateOne({ userId: user.id, placeId: filters.place_id }, { $set: payload });
+      } else if (table === 'collections') {
+        await collections.collections.updateOne({ _id: toObjectId(filters.id), userId: user.id }, { $set: payload });
+      } else if (table === 'notifications') {
+        await collections.notifications.updateMany({ _id: filters.id, userId: user.id }, { $set: payload });
+      } else {
+        return res.status(400).json({ message: `Update for ${table} is not available in the Mongo backend.` });
+      }
+      return res.json({ data: [payload], error: null });
+    }
+
+    if (table === 'community_guidelines') {
+      const guideline = await collections.guidelines.findOne({ status: 'published' }, { sort: { version: -1 } });
+      return res.json({ data: guideline ? [{
+        id: guideline._id,
+        body: guideline.body,
+        version: guideline.version,
+        status: guideline.status,
+        updated_at: guideline.updatedAt,
+        created_at: guideline.createdAt,
+      }] : [], error: null });
+    }
+    if (table === 'community_guideline_history') {
+      const rows = await collections.guidelineHistory.find({}).sort({ version: -1 }).limit(20).toArray();
+      return res.json({ data: rows.map((row) => ({
+        id: row._id,
+        version: row.version,
+        changed_by: row.changedBy,
+        reason: row.reason,
+        created_at: row.createdAt,
+      })), error: null });
+    }
+    if (table === 'place_categories') {
+      const rows = await collections.categories.find({ isActive: true }).sort({ sortOrder: 1 }).toArray();
+      return res.json({ data: rows.map((row) => ({
+        id: row._id.toHexString(),
+        parent_id: row.parentId || null,
+        slug: row.slug,
+        name: row.name,
+        icon_key: row.iconKey,
+        theme_key: row.themeKey,
+      })), error: null, count: rows.length });
+    }
+    if (table === 'places') {
+      const filter = { status: 'published' };
+      if (filters.id) filter._id = toObjectId(filters.id);
+      if (filters.slug) filter.slug = filters.slug;
+      const rows = await collections.places.find(filter).limit(200).toArray();
+      return res.json({ data: await Promise.all(rows.map(publicPlace)), error: null, count: rows.length });
+    }
+    if (table === 'profiles') {
+      if (filters.id) {
+        const profile = await collections.profiles.findOne({ _id: filters.id });
+        if (!profile || (!profile.isPublic && profile._id !== user?.id)) return res.json({ data: null, error: null });
+        return res.json({ data: {
+          id: profile._id,
+          handle: profile.handle,
+          display_name: profile.displayName,
+          bio: profile.bio || '',
+          avatar_path: profile.avatarPath || null,
+          is_public: profile.isPublic,
+        }, error: null });
+      }
+    }
+    if (table === 'user_roles') {
+      if (filters.user_id) {
+        const rows = await collections.roles.find({ userId: filters.user_id }).toArray();
+        return res.json({ data: rows.map((row) => ({ role: row.role })), error: null });
+      }
+    }
+    if (table === 'comments') {
+      const role = user ? await roleForUser(user.id) : null;
+      const canModerate = ['moderator', 'administrator'].includes(role);
+      const requestedReviewIds = filters['in:review_id'];
+      const hasReviewFilter = filters.review_id || (Array.isArray(requestedReviewIds) && requestedReviewIds.length > 0);
+      if (!canModerate && !hasReviewFilter) {
+        return res.status(400).json({ message: 'A review is required to load its public discussion.' });
+      }
+      if (filters.status && !['pending', 'published', 'hidden', 'removed'].includes(filters.status)) {
+        return res.status(400).json({ message: 'Unsupported comment status.' });
+      }
+      if (!canModerate && filters.status && filters.status !== 'published') {
+        return res.status(403).json({ message: 'Only moderators can view unpublished comments.' });
+      }
+      const filter = {
+        status: canModerate ? (filters.status || 'published') : 'published',
+      };
+      const reviewIds = requestedReviewIds;
+      if (Array.isArray(reviewIds)) filter.reviewId = { $in: reviewIds.map(String) };
+      else if (filters.review_id) filter.reviewId = String(filters.review_id);
+      if (filters.parent_id) filter.parentId = String(filters.parent_id);
+      const start = Math.max(0, Number(range?.start) || 0);
+      const limit = Math.min(500, Math.max(1, Number(range?.end) - start + 1 || 100));
+      const rows = await collections.comments.find(filter)
+        .sort({ createdAt: order?.ascending === false ? -1 : 1 })
+        .skip(start)
+        .limit(limit)
+        .toArray();
+      const data = await Promise.all(rows.map(async (row) => {
+        const [profile, review] = await Promise.all([
+          row.authorId ? collections.profiles.findOne({ _id: row.authorId }) : null,
+          collections.reviews.findOne({ _id: row.reviewId }),
+        ]);
+        return {
+          id: row._id,
+          review_id: row.reviewId,
+          parent_id: row.parentId || null,
+          author_id: row.authorId || null,
+          body: row.body,
+          status: row.status,
+          created_at: row.createdAt,
+          author: profile ? { handle: profile.handle, display_name: profile.displayName } : null,
+          review: review ? { title: review.title } : null,
+        };
+      }));
+      return res.json({ data, error: null, count: data.length });
+    }
+    if (table === 'place_suggestions') {
+      const role = user ? await roleForUser(user.id) : null;
+      if (!['moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Moderator access required.' });
+      const status = filters.status || 'pending';
+      const rows = await collections.submissions.find({ status }).sort({ createdAt: 1 }).limit(range?.end - range?.start + 1 || 100).toArray();
+      const data = await Promise.all(rows.map(async (row) => {
+        const category = row.categoryId ? await collections.categories.findOne({ _id: toObjectId(row.categoryId) }) : null;
+        const subcategory = row.subcategoryId ? await collections.categories.findOne({ _id: toObjectId(row.subcategoryId) }) : null;
+        const media = await collections.suggestionMedia.find({ suggestionId: row._id, status: 'pending' }).toArray();
+        return {
+          id: row._id.toHexString(),
+          candidate_name: row.candidateName,
+          description: row.description || '',
+          website_url: row.websiteUrl || '',
+          evidence_url: row.evidenceUrl || '',
+          address_line1: row.addressLine1 || '',
+          locality: row.locality || '',
+          district: row.district || '',
+          region: row.region || '',
+          country_code: row.countryCode || '',
+          country_name: row.countryName || '',
+          created_at: row.createdAt,
+          category: category ? { name: category.name } : null,
+          subcategory: subcategory ? { name: subcategory.name } : null,
+          media: media.map((item) => ({
+            object_path: item.objectPath,
+            alt_text: item.altText,
+            mime_type: item.mimeType,
+          })),
+        };
+      }));
+      return res.json({ data, error: null, count: data.length });
+    }
+    if (table === 'saved_places') {
+      if (!user) return res.json({ data: [], error: null });
+      if (filters.user_id && filters.user_id !== user.id) return res.json({ data: [], error: null });
+      const rows = await collections.saved.find({ userId: user.id }).toArray();
+      return res.json({ data: rows.map((row) => ({ place_id: row.placeId, private_note: row.privateNote || '' })), error: null });
+    }
+    if (table === 'reviews') {
+      const filter = {};
+      if (filters.place_id) filter.placeId = filters.place_id;
+      if (filters.author_id) filter.authorId = filters.author_id;
+      if (filters.id) filter._id = filters.id;
+      if (filters.status) filter.status = filters.status;
+      const role = user ? await roleForUser(user.id) : null;
+      const canViewPendingMedia = ['moderator', 'administrator'].includes(role);
+      if (!canViewPendingMedia && (!user || filters.author_id !== user.id)) filter.status = 'published';
+      const rows = await collections.reviews.find(filter).sort({ publishedAt: -1, createdAt: -1 }).limit(range?.end - range?.start + 1 || 50).toArray();
+      const data = await Promise.all(rows.map(async (row) => {
+        const [profile, mediaRows] = await Promise.all([
+          collections.profiles.findOne({ _id: row.authorId }),
+          collections.reviewMedia.find({
+            reviewId: row._id,
+            ...(row.status === 'published'
+              ? { status: 'published' }
+              : (user?.id === row.authorId && !canViewPendingMedia ? { status: 'pending' } : {})),
+          }).toArray(),
+        ]);
+        return {
+          id: row._id,
+          place_id: row.placeId,
+          author_id: row.authorId,
+          title: row.title,
+          body: row.body,
+          overall_rating: row.overallRating,
+          visit_date: row.visitDate,
+          visit_period: row.visitPeriod,
+          status: row.status,
+          helpful_count: row.helpfulCount || 0,
+          dislike_count: row.dislikeCount || 0,
+          published_at: row.publishedAt || null,
+          created_at: row.createdAt,
+          author: profile ? [{ handle: profile.handle, display_name: profile.displayName }] : [],
+          ratings: [],
+          media: mediaRows.map((item) => ({
+            object_path: item.objectPath,
+            mime_type: item.mimeType,
+            status: item.status,
+          })),
+        };
+      }));
+      return res.json({ data, error: null, count: data.length });
+    }
+    if (table === 'collections') {
+      const filter = { isPublic: true };
+      const rows = await collections.collections.find(filter).limit(50).toArray();
+      return res.json({ data: rows.map((row) => ({
+        id: row._id.toHexString(),
+        name: row.name,
+        description: row.description,
+        is_public: row.isPublic,
+      })), error: null });
+    }
+    if (table === 'notification_preferences') {
+      if (!user) return res.json({ data: null, error: null });
+      const preference = await collections.notificationPreferences.findOne({ userId: user.id });
+      return res.json({ data: preference ? {
+        user_id: preference.userId,
+        in_app_helpful_votes: preference.in_app_helpful_votes !== false,
+        in_app_replies: preference.in_app_replies !== false,
+        in_app_follows: preference.in_app_follows !== false,
+        email_review_updates: preference.email_review_updates !== false,
+        email_replies: preference.email_replies !== false,
+        email_place_updates: preference.email_place_updates === true,
+        product_announcements: preference.product_announcements === true,
+      } : null, error: null });
+    }
+    if (table === 'notifications') {
+      if (!user) return res.json({ data: [], error: null });
+      const rows = await collections.notifications.find({ userId: user.id }).sort({ createdAt: -1 }).toArray();
+      return res.json({ data: rows.map((row) => ({
+        id: row._id,
+        kind: row.kind,
+        title: row.title,
+        body: row.body,
+        read_at: row.readAt || null,
+        created_at: row.createdAt,
+      })), error: null });
+    }
+    return res.json({ data: [], error: null, count: 0 });
+  } catch (error) {
+    res.status(500).json({ message: error.message || 'Database request failed.' });
+  }
+});
+
+app.use('/api/data', requireAuth, async (req, res) => {
+  res.status(404).json({ message: 'Use the Mongo data query endpoint.' });
+});
+
+const storage = multer({
+  dest: uploadDir,
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => cb(null, allowedImageTypes.has(file.mimetype)),
+});
+
+app.post('/api/uploads/:bucket/remove', requireAuth, async (req, res) => {
+  const { bucket } = req.params;
+  if (!['place-media', 'review-media', 'profile-photos'].includes(bucket)) {
+    return res.status(400).json({ message: 'Unsupported image collection.' });
+  }
+  if (!Array.isArray(req.body.paths)) return res.status(400).json({ message: 'Provide image paths to remove.' });
+  const removed = [];
+  for (const objectPath of req.body.paths) {
+    const upload = await collections.uploads.findOne({ _id: objectPath, userId: req.authUser.id, bucket });
+    if (!upload) continue;
+    const [placeMedia, suggestionMedia, reviewMedia] = await Promise.all([
+      collections.media.findOne({ objectPath }),
+      collections.suggestionMedia.findOne({ objectPath }),
+      collections.reviewMedia.findOne({ objectPath }),
+    ]);
+    if (placeMedia?.status === 'published' || (suggestionMedia && suggestionMedia.status !== 'pending')
+      || (reviewMedia && reviewMedia.status !== 'pending')) {
+      return res.status(409).json({ message: 'Published photos cannot be removed through this upload request.' });
+    }
+    await removeStoredFile(path.resolve(uploadDir, upload.fileName));
+    await Promise.all([
+      collections.suggestionMedia.deleteOne({ objectPath, uploadedBy: req.authUser.id, status: 'pending' }),
+      collections.reviewMedia.deleteOne({ objectPath, uploadedBy: req.authUser.id, status: 'pending' }),
+      collections.uploads.deleteOne({ _id: objectPath, userId: req.authUser.id, bucket }),
+    ]);
+    removed.push({ path: objectPath });
+  }
+  return res.json({ data: removed });
+});
+
+app.post('/api/uploads/:bucket', requireAuth, storage.single('file'), async (req, res) => {
+  if (!['place-media', 'review-media', 'profile-photos'].includes(req.params.bucket)) {
+    if (req.file) await removeStoredFile(req.file.path);
+    return res.status(400).json({ message: 'Unsupported image collection.' });
+  }
+  if (!req.file) return res.status(400).json({ message: 'Upload a JPG, PNG or WebP image.' });
+  if (req.params.bucket === 'review-media' && req.file.size > 8 * 1024 * 1024) {
+    await removeStoredFile(req.file.path);
+    return res.status(400).json({ message: 'Review photos must be smaller than 8 MB.' });
+  }
+  if (req.params.bucket === 'profile-photos' && req.file.size > 5 * 1024 * 1024) {
+    await removeStoredFile(req.file.path);
+    return res.status(400).json({ message: 'Profile photos must be smaller than 5 MB.' });
+  }
+  const contents = await readFile(req.file.path);
+  if (imageMimeType(contents) !== req.file.mimetype) {
+    await removeStoredFile(req.file.path);
+    return res.status(400).json({ message: 'The uploaded file does not match its image type.' });
+  }
+  const extension = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' }[req.file.mimetype];
+  const fileName = `${randomUUID()}${extension}`;
+  const objectPath = `/uploads/${fileName}`;
+  const target = path.resolve(uploadDir, fileName);
+  try {
+    await writeFile(target, contents);
+    await unlink(req.file.path);
+    await collections.uploads.insertOne({
+      _id: objectPath,
+      fileName,
+      userId: req.authUser.id,
+      bucket: req.params.bucket,
+      mimeType: req.file.mimetype,
+      byteSize: req.file.size,
+      createdAt: new Date(),
+    });
+  } catch (error) {
+    await removeStoredFile(req.file.path);
+    await removeStoredFile(target);
+    throw error;
+  }
+  res.status(201).json({ path: objectPath, url: objectPath });
+});
+
+app.post('/api/uploads/:bucket/signed-url', async (req, res) => {
+  const { bucket } = req.params;
+  const objectPath = req.body.path;
+  if (!['place-media', 'review-media', 'profile-photos'].includes(bucket)) {
+    return res.status(400).json({ message: 'Unsupported image collection.' });
+  }
+  const storedUpload = typeof objectPath === 'string'
+    ? await collections.uploads.findOne({ _id: objectPath, bucket })
+    : null;
+  if (!storedUpload) return res.status(404).json({ message: 'Uploaded image not found.' });
+  const user = getUserFromRequest(req);
+  const isPublic = bucket === 'place-media'
+    ? Boolean(await collections.media.findOne({ objectPath, status: 'published' }))
+    : bucket === 'review-media'
+      ? Boolean(await collections.reviewMedia.findOne({ objectPath, status: 'published' }))
+      : Boolean(await collections.profiles.findOne({ avatarPath: objectPath, isPublic: true }));
+  const role = user ? await roleForUser(user.id) : null;
+  const isOwner = user?.id === storedUpload.userId;
+  const isModerator = ['moderator', 'administrator'].includes(role);
+  if (!isPublic && !isOwner && !isModerator) return res.status(403).json({ message: 'You cannot view this image.' });
+  const expires = Math.floor(Date.now() / 1000) + 30 * 60;
+  const subject = isPublic ? 'public' : user.id;
+  const signature = createHmac('sha256', jwtSecret)
+    .update(`${bucket}:${objectPath}:${expires}:${subject}`)
+    .digest('hex');
+  const url = `/uploads/${encodeURIComponent(storedUpload.fileName)}?expires=${expires}&subject=${encodeURIComponent(subject)}&signature=${signature}`;
+  return res.json({ signedUrl: url });
+});
+
+app.get('/uploads/:fileName', async (req, res) => {
+  const objectPath = `/uploads/${req.params.fileName}`;
+  const upload = await collections.uploads.findOne({ _id: objectPath });
+  if (!upload) return res.status(404).end();
+  const isPublic = upload.bucket === 'place-media'
+    ? Boolean(await collections.media.findOne({ objectPath, status: 'published' }))
+    : upload.bucket === 'review-media'
+      ? Boolean(await collections.reviewMedia.findOne({ objectPath, status: 'published' }))
+      : upload.bucket === 'profile-photos'
+        ? Boolean(await collections.profiles.findOne({ avatarPath: objectPath, isPublic: true }))
+        : false;
+  if (!isPublic) {
+    const expires = Number(req.query.expires);
+    const subject = String(req.query.subject || '');
+    const suppliedSignature = Buffer.from(String(req.query.signature || ''), 'hex');
+    const expectedSignature = Buffer.from(createHmac('sha256', jwtSecret)
+      .update(`${upload.bucket}:${objectPath}:${expires}:${subject}`)
+      .digest('hex'), 'hex');
+    const signatureIsValid = suppliedSignature.length === expectedSignature.length
+      && timingSafeEqual(suppliedSignature, expectedSignature);
+    const signedAccessIsValid = Number.isSafeInteger(expires) && expires > Date.now() / 1000
+      && subject !== 'public' && signatureIsValid;
+    const role = signedAccessIsValid ? await roleForUser(subject) : null;
+    if (!signedAccessIsValid || (upload.userId !== subject && !['moderator', 'administrator'].includes(role))) {
+      return res.status(403).end();
+    }
+  }
+  res.type(upload.mimeType);
+  return res.sendFile(path.resolve(uploadDir, upload.fileName));
+});
+
+app.get('/api/user/profile', requireAuth, async (req, res) => {
+  const profile = await collections.profiles.findOne({ _id: req.authUser.id });
+  res.json(profile ? {
+    id: profile._id,
+    handle: profile.handle,
+    display_name: profile.displayName,
+    bio: profile.bio || '',
+    avatar_path: profile.avatarPath || null,
+    is_public: profile.isPublic,
+  } : null);
+});
+
+app.get('/api/user/saved', requireAuth, async (req, res) => {
+  const rows = await collections.saved.find({ userId: req.authUser.id }).toArray();
+  res.json(rows.map((row) => ({ place_id: row.placeId })));
+});
+
+app.post('/api/user/saved/:placeId', requireAuth, async (req, res) => {
+  await collections.saved.updateOne(
+    { userId: req.authUser.id, placeId: req.params.placeId },
+    { $setOnInsert: { userId: req.authUser.id, placeId: req.params.placeId, createdAt: new Date() } },
+    { upsert: true },
+  );
+  res.status(201).json({ success: true });
+});
+
+app.delete('/api/user/saved/:placeId', requireAuth, async (req, res) => {
+  await collections.saved.deleteOne({ userId: req.authUser.id, placeId: req.params.placeId });
+  res.json({ success: true });
+});
+
+app.use('/api', (_req, res) => res.status(404).json({ message: 'API endpoint not found.' }));
+
+const distDir = path.resolve(__dirname, '../dist');
+app.use(express.static(distDir));
+app.use((req, res, next) => {
+  if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) return next();
+  res.sendFile(path.join(distDir, 'index.html'));
+});
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  console.error('LENS request failed', { path: req.path, error });
+  const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
+  return res.status(status).json({
+    message: status === 500
+      ? 'The LENS API encountered an internal error. Please try again; if it persists, contact LENS support.'
+      : error.message,
+  });
+});
+
+app.listen(port, host, () => {
+  console.log(`LENS Mongo API listening on http://127.0.0.1:${port}`);
+});
