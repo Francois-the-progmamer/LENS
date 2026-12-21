@@ -10,6 +10,7 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MongoClient, ObjectId } from 'mongodb';
@@ -49,6 +50,7 @@ app.set('trust proxy', 1);
 
 const port = resolveApiPort(process.env);
 const isProduction = process.env.NODE_ENV === 'production';
+const strictProduction = process.env.REQUIRE_MONGODB === 'true' || process.env.LENS_STRICT_PRODUCTION === 'true';
 const host = process.env.API_HOST || '0.0.0.0';
 const mongoUri = (process.env.MONGODB_URI || '').trim();
 const databaseName = (process.env.MONGODB_DATABASE || 'lens').trim();
@@ -58,20 +60,27 @@ function resolveRuntimeJwtSecret() {
   if (isValidJwtSecret(configuredJwtSecret)) {
     return configuredJwtSecret;
   }
-  if (isProduction) {
-    throw new Error('Production startup requires LENS_JWT_SECRET to be a strong, non-placeholder secret of at least 32 characters.');
+  if (strictProduction) {
+    throw new Error('Strict production startup requires LENS_JWT_SECRET to be a strong, non-placeholder secret of at least 32 characters.');
   }
-  console.warn('[LENS] LENS_JWT_SECRET is unset or weak — using an ephemeral in-memory development secret for this process.');
+  console.warn('[LENS] LENS_JWT_SECRET is unset or weak — using an ephemeral in-memory secret for this process. Set LENS_JWT_SECRET for persistent sessions across restarts.');
   return randomBytes(32).toString('hex');
 }
 const jwtSecret = resolveRuntimeJwtSecret();
 
 const allowedOrigins = new Set((process.env.LENS_ALLOWED_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean));
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const uploadDir = (!isProduction && process.env.LENS_UPLOAD_DIR)
+let uploadDir = (!isProduction && process.env.LENS_UPLOAD_DIR)
   ? path.resolve(process.env.LENS_UPLOAD_DIR)
   : path.resolve(__dirname, '../public/uploads');
-await mkdir(uploadDir, { recursive: true });
+try {
+  await mkdir(uploadDir, { recursive: true });
+} catch (error) {
+  if (strictProduction || (error?.code !== 'EROFS' && error?.code !== 'EACCES')) throw error;
+  uploadDir = path.join(os.tmpdir(), 'lens-uploads');
+  console.warn(`[LENS] Upload directory is not writable (${error.code}) — using temporary directory ${uploadDir}.`);
+  await mkdir(uploadDir, { recursive: true });
+}
 
 let firebaseProjectId = '';
 try {
@@ -266,11 +275,13 @@ app.use('/api', rateLimit({
 
 let db;
 let usingMockDb = false;
-const requireMongo = isProduction || process.env.REQUIRE_MONGODB === 'true';
+const requireMongo = strictProduction;
 const forceMockInTest = !isProduction && process.env.LENS_USE_MOCK_DB === 'true';
-const candidateMongoUri = forceMockInTest ? '' : (mongoUri || (!requireMongo ? 'mongodb://127.0.0.1:27017' : ''));
+const candidateMongoUri = forceMockInTest
+  ? ''
+  : (mongoUri || (!requireMongo && !isProduction ? 'mongodb://127.0.0.1:27017' : ''));
 if (requireMongo && !isValidMongoUri(mongoUri)) {
-  throw new Error('MONGODB_URI must be configured with a valid mongodb:// or mongodb+srv:// connection string when running in production or with REQUIRE_MONGODB=true.');
+  throw new Error('MONGODB_URI must be configured with a valid mongodb:// or mongodb+srv:// connection string when REQUIRE_MONGODB=true or LENS_STRICT_PRODUCTION=true.');
 }
 if (candidateMongoUri) {
   try {
@@ -291,12 +302,12 @@ if (candidateMongoUri) {
   }
 } else {
   if (requireMongo) {
-    throw new Error('Refusing to start without MongoDB in production or when REQUIRE_MONGODB=true.');
+    throw new Error('Refusing to start without MongoDB when REQUIRE_MONGODB=true or LENS_STRICT_PRODUCTION=true.');
   }
   const persistPath = (!isProduction && process.env.LENS_DATA_PATH)
     ? path.resolve(process.env.LENS_DATA_PATH)
     : path.resolve(__dirname, '../.lens-data.json');
-  console.warn('[LENS] Using persistent local store.');
+  console.warn('[LENS] MONGODB_URI not configured — using local store (set MONGODB_URI and REQUIRE_MONGODB=true for persistent production storage).');
   db = createMockDb({ persistPath });
   usingMockDb = true;
 }

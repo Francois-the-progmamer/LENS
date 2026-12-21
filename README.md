@@ -48,8 +48,8 @@ node scripts/check-config.mjs --production
 There are **no default staff passwords** anywhere in this repository.
 
 - In **production** (`NODE_ENV=production`):
-  - The API server **never** auto-creates or resets staff accounts and **never** falls back to the local mock store.
-  - Startup fails closed if `LENS_JWT_SECRET` is missing, weak (< 32 characters), or a placeholder, or if `MONGODB_URI` is missing/unreachable.
+  - The API server **never** auto-creates or resets staff accounts.
+  - Set `REQUIRE_MONGODB=true` (or `LENS_STRICT_PRODUCTION=true`) to fail closed on startup if `LENS_JWT_SECRET` is missing/weak or `MONGODB_URI` is missing/unreachable. Without those flags (e.g., an initial Cloud Run preview deploy before secrets are wired), the server boots immediately on `PORT` using an ephemeral in-memory JWT secret and local store so health checks succeed while still keeping staff auto-seeding disabled.
   - `LOCAL_AUTO_VERIFY` is strictly ignored; email verification and email-address changes require SMTP delivery.
   - `npm run seed:mongo` fails closed unless `MONGODB_URI` is a remote (non-loopback) URI and `LENS_ADMIN_PASSWORD` and `LENS_MODERATOR_PASSWORD` are both provided, unique, at least 16 characters, and do not match known default or predictable passwords.
   - Re-running `npm run seed:mongo` **preserves existing staff passwords**. To deliberately rotate a staff password via the seed script, pass `LENS_ALLOW_STAFF_PASSWORD_RESET=true` explicitly for that single run and unset it immediately afterward.

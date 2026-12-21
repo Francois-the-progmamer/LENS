@@ -119,20 +119,22 @@ assert.notEqual(localRemoteSeedAccounts.code, 0, 'seed-accounts.mjs must refuse 
 
 const prodServerWeakJwt = await runScript('server/index.mjs', {
   NODE_ENV: 'production',
+  REQUIRE_MONGODB: 'true',
   PORT: '3999',
   MONGODB_URI: 'mongodb+srv://cluster.example.net/lens',
   LENS_JWT_SECRET: 'replace-with-something',
 });
-assert.notEqual(prodServerWeakJwt.code, 0, 'server/index.mjs must fail closed in production with weak/placeholder JWT secret');
+assert.notEqual(prodServerWeakJwt.code, 0, 'server/index.mjs must fail closed in strict production mode with weak/placeholder JWT secret');
 assert.match(prodServerWeakJwt.stderr, /LENS_JWT_SECRET/i);
 
 const prodServerNoMongo = await runScript('server/index.mjs', {
   NODE_ENV: 'production',
+  REQUIRE_MONGODB: 'true',
   PORT: '3999',
   MONGODB_URI: '',
   LENS_JWT_SECRET: randomBytes(32).toString('hex'),
 });
-assert.notEqual(prodServerNoMongo.code, 0, 'server/index.mjs must fail closed in production without MONGODB_URI');
+assert.notEqual(prodServerNoMongo.code, 0, 'server/index.mjs must fail closed in strict production mode without MONGODB_URI');
 assert.match(prodServerNoMongo.stderr, /MONGODB_URI/i);
 
 console.log('Staff bootstrap & production fail-closed security tests passed.');
