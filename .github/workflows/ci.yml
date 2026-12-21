@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Clean install from committed lockfile
+        run: bun install --frozen-lockfile
+
+      - name: Validate configuration template and env coverage
+        run: npm run check:config
+
+      - name: Syntax check server and test scripts
+        run: node --check server/*.mjs scripts/*.mjs
+
+      - name: Dependency security audit
+        run: bun audit
+
+      - name: Run staff bootstrap and fail-closed production tests
+        run: npm run test:staff
+
+      - name: Run API flow and security regression tests
+        run: npm run test:api
+
+      - name: Run Vite proxy and API port smoke test
+        run: npm run test:proxy
+
+      - name: Run database migration and authorization checks
+        run: npm run test:db
+
+      - name: Build production bundle
+        run: npm run build

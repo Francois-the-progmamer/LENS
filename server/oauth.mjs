@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { DEFAULT_API_PORT } from './config.mjs';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_STATES = 1000;
@@ -10,7 +11,7 @@ export const STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'lens_session';
 
 export function getAppUrl() {
-  const raw = process.env['APP_URL'] || process.env['VITE_PUBLIC_SITE_URL'] || `http://localhost:${process.env['PORT'] || process.env['API_PORT'] || 3000}`;
+  const raw = (process.env.APP_URL || process.env.VITE_PUBLIC_SITE_URL || `http://localhost:${process.env.PORT || process.env.API_PORT || DEFAULT_API_PORT}`).trim();
   return raw.replace(/\/+$/, '');
 }
 
@@ -20,14 +21,19 @@ export function getExpectedOrigin() {
 
 export function isAllowedRequestOrigin(originHeader, req) {
   if (!originHeader) return false;
-  if (originHeader === getExpectedOrigin()) return true;
-  const forwardedHost = req?.get?.('x-forwarded-host') || req?.get?.('host');
-  if (forwardedHost) {
-    try {
-      const parsed = new URL(originHeader);
-      if (parsed.host === forwardedHost) return true;
-    } catch {
-      return false;
+  let parsed;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.origin === getExpectedOrigin()) return true;
+  const hostHeader = req?.get?.('host');
+  if (hostHeader && parsed.host === hostHeader) {
+    const reqProto = (req?.protocol || 'http').toLowerCase();
+    if (parsed.protocol === `${reqProto}:` || parsed.protocol === 'https:') {
+      return true;
     }
   }
   return false;
@@ -43,6 +49,13 @@ export function sha256Hex(value) {
 
 function base64Url(buffer) {
   return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function safeRelativePath(value) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) {
+    return '/';
+  }
+  return value;
 }
 
 export function createOAuthState(returnTo = '/') {
@@ -63,7 +76,7 @@ export function createOAuthState(returnTo = '/') {
   pendingStates.set(state, {
     nonceHash: sha256Hex(nonce),
     codeVerifier,
-    returnTo: typeof returnTo === 'string' && returnTo.startsWith('/') && !returnTo.startsWith('//') ? returnTo : '/',
+    returnTo: safeRelativePath(returnTo),
     expiresAt: now + STATE_TTL_MS,
   });
 
@@ -113,11 +126,12 @@ export function stateCookieOptions(req, maxAge) {
 }
 
 export function renderOAuthCallbackHtml(success, errorMessage, returnTo = '/') {
+  const safeNext = safeRelativePath(returnTo);
   const payload = success
-    ? { type: 'OAUTH_AUTH_SUCCESS', next: returnTo }
-    : { type: 'OAUTH_AUTH_ERROR', error: errorMessage || 'Authentication failed' };
-  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
-  const safeReturnTo = JSON.stringify(returnTo).replace(/</g, '\\u003c');
+    ? { type: 'OAUTH_AUTH_SUCCESS', next: safeNext }
+    : { type: 'OAUTH_AUTH_ERROR', error: String(errorMessage || 'Authentication failed').slice(0, 240) };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  const safeReturnTo = JSON.stringify(safeNext).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const statusText = success
     ? 'Authentication successful. This window will close automatically.'
     : 'Authentication failed. You can close this window and try again.';

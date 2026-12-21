@@ -10,12 +10,19 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MongoClient, ObjectId } from 'mongodb';
+import {
+  isValidJwtSecret,
+  isValidMongoUri,
+  resolveApiPort,
+  sanitizeExternalUrl,
+  stripHeaderNewlines,
+} from './config.mjs';
 import { createMockDb } from './mock-mongo.mjs';
 import { ensureAccount } from './seed-account.mjs';
+import { validateStaffPassword } from './staff-security.mjs';
 import {
   isEmailConfigured,
   passwordResetEmailTemplate,
@@ -40,37 +47,30 @@ import {
 const app = express();
 app.set('trust proxy', 1);
 
-const port = Number(process.env.PORT || process.env.API_PORT || 3000);
+const port = resolveApiPort(process.env);
 const isProduction = process.env.NODE_ENV === 'production';
 const host = process.env.API_HOST || '0.0.0.0';
 const mongoUri = (process.env.MONGODB_URI || '').trim();
 const databaseName = (process.env.MONGODB_DATABASE || 'lens').trim();
 
 const configuredJwtSecret = (process.env.LENS_JWT_SECRET || '').trim();
-async function resolveRuntimeJwtSecret() {
-  if (configuredJwtSecret && !configuredJwtSecret.startsWith('replace-with-') && configuredJwtSecret.length >= 32) {
+function resolveRuntimeJwtSecret() {
+  if (isValidJwtSecret(configuredJwtSecret)) {
     return configuredJwtSecret;
   }
-  const secretPath = path.join(os.tmpdir(), 'lens-runtime-jwt.key');
-  try {
-    const existing = (await readFile(secretPath, 'utf8')).trim();
-    if (existing.length >= 32) return existing;
-  } catch {
-    // Generate a new runtime secret below
+  if (isProduction) {
+    throw new Error('Production startup requires LENS_JWT_SECRET to be a strong, non-placeholder secret of at least 32 characters.');
   }
-  const generated = randomBytes(32).toString('hex');
-  try {
-    await writeFile(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
-  } catch {
-    // Non-fatal if temp directory is read-only
-  }
-  return generated;
+  console.warn('[LENS] LENS_JWT_SECRET is unset or weak — using an ephemeral in-memory development secret for this process.');
+  return randomBytes(32).toString('hex');
 }
-const jwtSecret = await resolveRuntimeJwtSecret();
+const jwtSecret = resolveRuntimeJwtSecret();
 
 const allowedOrigins = new Set((process.env.LENS_ALLOWED_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean));
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const uploadDir = path.resolve(__dirname, '../public/uploads');
+const uploadDir = (!isProduction && process.env.LENS_UPLOAD_DIR)
+  ? path.resolve(process.env.LENS_UPLOAD_DIR)
+  : path.resolve(__dirname, '../public/uploads');
 await mkdir(uploadDir, { recursive: true });
 
 let firebaseProjectId = '';
@@ -266,7 +266,12 @@ app.use('/api', rateLimit({
 
 let db;
 let usingMockDb = false;
-const candidateMongoUri = mongoUri || (process.env.REQUIRE_MONGODB !== 'true' ? 'mongodb://127.0.0.1:27017' : '');
+const requireMongo = isProduction || process.env.REQUIRE_MONGODB === 'true';
+const forceMockInTest = !isProduction && process.env.LENS_USE_MOCK_DB === 'true';
+const candidateMongoUri = forceMockInTest ? '' : (mongoUri || (!requireMongo ? 'mongodb://127.0.0.1:27017' : ''));
+if (requireMongo && !isValidMongoUri(mongoUri)) {
+  throw new Error('MONGODB_URI must be configured with a valid mongodb:// or mongodb+srv:// connection string when running in production or with REQUIRE_MONGODB=true.');
+}
 if (candidateMongoUri) {
   try {
     const client = new MongoClient(candidateMongoUri, {
@@ -276,14 +281,21 @@ if (candidateMongoUri) {
     db = client.db(databaseName);
     console.log(`[LENS] Connected to MongoDB database "${databaseName}" (${mongoUri ? 'configured URI' : 'local default'}).`);
   } catch (error) {
-    if (process.env.REQUIRE_MONGODB === 'true') throw error;
-    const persistPath = path.resolve(__dirname, '../.lens-data.json');
+    if (requireMongo) throw error;
+    const persistPath = (!isProduction && process.env.LENS_DATA_PATH)
+      ? path.resolve(process.env.LENS_DATA_PATH)
+      : path.resolve(__dirname, '../.lens-data.json');
     console.warn(`[LENS] MongoDB unavailable (${error.message}) — using persistent local store.`);
     db = createMockDb({ persistPath });
     usingMockDb = true;
   }
 } else {
-  const persistPath = path.resolve(__dirname, '../.lens-data.json');
+  if (requireMongo) {
+    throw new Error('Refusing to start without MongoDB in production or when REQUIRE_MONGODB=true.');
+  }
+  const persistPath = (!isProduction && process.env.LENS_DATA_PATH)
+    ? path.resolve(process.env.LENS_DATA_PATH)
+    : path.resolve(__dirname, '../.lens-data.json');
   console.warn('[LENS] Using persistent local store.');
   db = createMockDb({ persistPath });
   usingMockDb = true;
@@ -622,9 +634,28 @@ async function seedMinimumData() {
     ]);
   }
 
-  if (usingMockDb || (!isProduction && await collections.users.countDocuments() === 0)) {
-    await ensureAccount(db, 'admin@lens.place', process.env.LENS_ADMIN_PASSWORD || 'LensAdmin!2026', 'LENS Administrator', 'administrator');
-    await ensureAccount(db, 'moderator@lens.place', process.env.LENS_MODERATOR_PASSWORD || 'LensModeration!2026', 'LENS Moderator', 'moderator');
+  if (!isProduction && usingMockDb && await collections.users.countDocuments() === 0) {
+    const localAdminPassword = process.env.LENS_ADMIN_PASSWORD || '';
+    const localModeratorPassword = process.env.LENS_MODERATOR_PASSWORD || '';
+    if (localAdminPassword && localModeratorPassword) {
+      validateStaffPassword(localAdminPassword, 'LENS_ADMIN_PASSWORD', { minLength: 12 });
+      validateStaffPassword(localModeratorPassword, 'LENS_MODERATOR_PASSWORD', { minLength: 12 });
+      if (localAdminPassword === localModeratorPassword) {
+        throw new Error('LENS_ADMIN_PASSWORD and LENS_MODERATOR_PASSWORD must be unique.');
+      }
+      await ensureAccount(db, process.env.LENS_ADMIN_EMAIL || 'admin@lens.place', localAdminPassword, 'LENS Administrator', 'administrator', {
+        allowPasswordReset: false,
+        strictPassword: true,
+        minPasswordLength: 12,
+      });
+      await ensureAccount(db, process.env.LENS_MODERATOR_EMAIL || 'moderator@lens.place', localModeratorPassword, 'LENS Moderator', 'moderator', {
+        allowPasswordReset: false,
+        strictPassword: true,
+        minPasswordLength: 12,
+      });
+    } else {
+      console.warn('[LENS] No staff accounts exist yet. Set strong, unique LENS_ADMIN_PASSWORD and LENS_MODERATOR_PASSWORD and run `npm run seed:mongo` to bootstrap staff access.');
+    }
   }
 
   // Purge legacy test account and any test/gibberish reviews from local store or initial database
@@ -931,12 +962,28 @@ const contactLimiter = rateLimit({
   message: { message: 'Too many messages sent recently. Please try again shortly.' },
 });
 
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 25,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { message: 'Too many authentication attempts. Please wait and try again.' },
+});
+
+const strictAuthLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { message: 'Too many sensitive account requests. Please wait before trying again.' },
+});
+
 app.post('/api/contact', contactLimiter, async (req, res) => {
   const honeypot = String(req.body?.company || req.body?.website || '').trim();
   if (honeypot) {
     return res.status(200).json({ ok: true, id: 'accepted' });
   }
-  const name = String(req.body?.name || '').trim().slice(0, 120);
+  const name = stripHeaderNewlines(String(req.body?.name || '')).slice(0, 120);
   const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254);
   const topic = String(req.body?.topic || 'general').trim().toLowerCase().slice(0, 40);
   const message = String(req.body?.message || '').trim().slice(0, 4000);
@@ -945,11 +992,12 @@ app.post('/api/contact', contactLimiter, async (req, res) => {
   if (message.length < 15) return res.status(400).json({ message: 'Please include at least 15 characters in your message.' });
 
   const id = randomUUID();
+  const safeTopic = ['general', 'safety', 'listing', 'partnership'].includes(topic) ? topic : 'general';
   await collections.contactMessages.insertOne({
     _id: id,
     name,
     email,
-    topic: ['general', 'safety', 'listing', 'partnership'].includes(topic) ? topic : 'general',
+    topic: safeTopic,
     message,
     status: 'received',
     createdAt: new Date(),
@@ -958,11 +1006,11 @@ app.post('/api/contact', contactLimiter, async (req, res) => {
   let forwarded = false;
   if (isEmailConfigured()) {
     try {
-      const destination = topic === 'safety' ? 'safety@lens.place' : 'hello@lens.place';
+      const destination = safeTopic === 'safety' ? 'safety@lens.place' : 'hello@lens.place';
       await sendMail({
         to: destination,
-        subject: `[LENS Contact · ${topic}] Message from ${name}`,
-        text: `From: ${name} <${email}>\nTopic: ${topic}\nReference: ${id}\n\n${message}`,
+        subject: stripHeaderNewlines(`[LENS Contact · ${safeTopic}] Message from ${name}`),
+        text: `From: ${name} <${email}>\nTopic: ${safeTopic}\nReference: ${id}\n\n${message}`,
       });
       forwarded = true;
     } catch (mailError) {
@@ -1058,6 +1106,9 @@ async function findOrCreateGoogleAccount({ googleSub, email, name = '' }) {
     await collections.roles.insertOne({ userId: id, role: 'registered_user', createdAt: new Date() });
     user = { _id: id, email: normalizedEmail, emailConfirmedAt: confirmedAt };
   } else {
+    if (user.googleSub && googleSub && user.googleSub !== googleSub) {
+      throw new Error('This email is already linked to a different Google account.');
+    }
     const updates = {};
     if (!user.googleSub && googleSub) updates.googleSub = googleSub;
     if (!user.emailConfirmedAt) updates.emailConfirmedAt = confirmedAt;
@@ -1075,15 +1126,22 @@ async function findOrCreateGoogleAccount({ googleSub, email, name = '' }) {
   };
 }
 
-app.post('/api/auth/firebase', async (req, res) => {
+app.post('/api/auth/firebase', authLimiter, async (req, res) => {
   if (!isFirebaseGoogleConfigured()) {
     return res.status(503).json({
       error: 'provider_not_enabled',
       message: 'Google sign-in is not configured on this server.',
     });
   }
+  const idToken = req.body?.idToken;
+  if (typeof idToken !== 'string' || !idToken.trim() || idToken.length > 8192) {
+    return res.status(400).json({
+      error: 'invalid_google_token',
+      message: 'Provide a valid Google sign-in token.',
+    });
+  }
   try {
-    const verified = await verifyFirebaseIdToken(req.body?.idToken);
+    const verified = await verifyFirebaseIdToken(idToken);
     const account = await findOrCreateGoogleAccount({
       googleSub: verified.sub,
       email: verified.email,
@@ -1103,9 +1161,10 @@ app.post('/api/auth/firebase', async (req, res) => {
       },
     });
   } catch (error) {
+    console.warn('[LENS] Google token verification rejected:', error?.message || 'unknown error');
     return res.status(401).json({
       error: 'invalid_google_token',
-      message: error?.message || 'Google sign-in could not be verified.',
+      message: 'Google sign-in could not be verified. Please try again.',
     });
   }
 });
@@ -1196,7 +1255,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res, next) => {
   }
 });
 
-app.post('/api/auth/signup', async (req, res) => {
+app.post('/api/auth/signup', authLimiter, async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const displayName = String(req.body.displayName || '').trim();
@@ -1208,7 +1267,10 @@ app.post('/api/auth/signup', async (req, res) => {
   const passwordHash = await bcrypt.hash(password, 12);
   const id = randomUUID();
   const smtpReady = isEmailConfigured();
-  const autoVerify = process.env.LOCAL_AUTO_VERIFY === 'true' || (!smtpReady && usingMockDb && process.env.LOCAL_AUTO_VERIFY !== 'false');
+  const autoVerify = !isProduction && (
+    process.env.LOCAL_AUTO_VERIFY === 'true'
+    || (!smtpReady && usingMockDb && process.env.LOCAL_AUTO_VERIFY !== 'false')
+  );
   const confirmedAt = autoVerify ? new Date() : null;
 
   await collections.users.insertOne({
@@ -1254,7 +1316,7 @@ app.post('/api/auth/signup', async (req, res) => {
   });
 });
 
-app.post('/api/auth/signin', async (req, res) => {
+app.post('/api/auth/signin', authLimiter, async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const user = await collections.users.findOne({ email });
@@ -1296,7 +1358,7 @@ app.post('/api/auth/signout', (req, res) => {
   res.json({ success: true });
 });
 
-app.post('/api/auth/resend-verification', async (req, res) => {
+app.post('/api/auth/resend-verification', strictAuthLimiter, async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   if (!email) return res.status(400).json({ message: 'Provide an email address.' });
   if (!isEmailConfigured()) {
@@ -1323,7 +1385,7 @@ app.post('/api/auth/resend-verification', async (req, res) => {
   return res.json({ success: true });
 });
 
-app.post('/api/auth/verify-email', async (req, res) => {
+app.post('/api/auth/verify-email', strictAuthLimiter, async (req, res) => {
   const rawToken = String(req.body.token || '');
   const type = req.body.type === 'email_change' ? 'email_change' : 'signup';
   const record = await consumeAuthToken(rawToken, type);
@@ -1346,7 +1408,7 @@ app.post('/api/auth/verify-email', async (req, res) => {
   });
 });
 
-app.post('/api/auth/password-reset', async (req, res) => {
+app.post('/api/auth/password-reset', strictAuthLimiter, async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Enter a valid email address.' });
   if (!isEmailConfigured()) {
@@ -1374,7 +1436,7 @@ app.post('/api/auth/password-reset', async (req, res) => {
   return res.json({ success: true });
 });
 
-app.post('/api/auth/verify-recovery', async (req, res) => {
+app.post('/api/auth/verify-recovery', strictAuthLimiter, async (req, res) => {
   const record = await consumeAuthToken(req.body.token, 'recovery');
   if (!record) {
     return res.status(400).json({ error: 'invalid_token', message: 'This password recovery link is invalid or has expired.' });
@@ -1396,7 +1458,7 @@ app.post('/api/auth/verify-recovery', async (req, res) => {
   });
 });
 
-app.post('/api/auth/reauthenticate', requireAuth, async (req, res) => {
+app.post('/api/auth/reauthenticate', strictAuthLimiter, requireAuth, async (req, res) => {
   if (!isEmailConfigured()) {
     return res.status(503).json({
       error: 'email_not_configured',
@@ -1421,7 +1483,7 @@ app.post('/api/auth/reauthenticate', requireAuth, async (req, res) => {
   return res.json({ success: true });
 });
 
-app.post('/api/auth/update-password', requireAuth, async (req, res) => {
+app.post('/api/auth/update-password', strictAuthLimiter, requireAuth, async (req, res) => {
   const password = String(req.body.password || '');
   if (password.length < 12) return res.status(400).json({ message: 'Choose a password with at least 12 characters.' });
 
@@ -1446,7 +1508,7 @@ app.post('/api/auth/update-password', requireAuth, async (req, res) => {
   return res.json({ success: true });
 });
 
-app.post('/api/auth/update-email', requireAuth, async (req, res) => {
+app.post('/api/auth/update-email', strictAuthLimiter, requireAuth, async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Enter a valid email address.' });
   if (await collections.users.findOne({ email, _id: { $ne: req.authUser.id } })) {
@@ -1470,7 +1532,7 @@ app.post('/api/auth/update-email', requireAuth, async (req, res) => {
     return res.json({ success: true, pendingVerification: true });
   }
 
-  if (process.env.LOCAL_AUTO_VERIFY === 'true' || usingMockDb || !isProduction) {
+  if (!isProduction && (process.env.LOCAL_AUTO_VERIFY === 'true' || usingMockDb)) {
     await collections.users.updateOne({ _id: req.authUser.id }, { $set: { email, emailConfirmedAt: new Date() } });
     const sessionToken = jwt.sign({ id: req.authUser.id, email }, jwtSecret, { expiresIn: '7d' });
     res.cookie(SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
@@ -1483,14 +1545,44 @@ app.post('/api/auth/update-email', requireAuth, async (req, res) => {
   });
 });
 
-app.post('/api/account/delete', requireAuth, async (req, res) => {
-  if (req.body.confirmation !== 'DELETE MY ACCOUNT') {
+app.post('/api/account/delete', strictAuthLimiter, requireAuth, async (req, res) => {
+  if (req.body?.confirmation !== 'DELETE MY ACCOUNT') {
     return res.status(400).json({ message: 'Type DELETE MY ACCOUNT exactly to confirm.' });
   }
+  const issuedAt = Number(req.authUser.iat || 0);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (!issuedAt || issuedAt > nowSeconds + 60 || nowSeconds - issuedAt > 600) {
+    return res.status(401).json({
+      error: 'recent_authentication_required',
+      message: 'Please sign in again before permanently deleting your account.',
+    });
+  }
   const userId = req.authUser.id;
+  await collections.audit.insertOne({
+    _id: randomUUID(),
+    actorId: userId,
+    action: 'account_deletion_requested',
+    entityType: 'users',
+    entityId: userId,
+    reason: 'Authenticated self-service account deletion',
+    createdAt: new Date(),
+  });
+  const userUploads = await collections.uploads.find({ userId }).toArray();
+  for (const upload of userUploads) {
+    const safePath = path.resolve(uploadDir, path.basename(String(upload.fileName || '')));
+    if (safePath.startsWith(uploadDir + path.sep)) {
+      await removeStoredFile(safePath);
+    }
+  }
+  await collections.uploads.deleteMany({ userId });
+  await collections.reviewMedia.deleteMany({ uploadedBy: userId });
+  await collections.suggestionMedia.deleteMany({ uploadedBy: userId });
   await collections.profiles.deleteOne({ _id: userId });
   await collections.profileLocations.deleteMany({ userId });
   await collections.profileFollows.deleteMany({ $or: [{ followerId: userId }, { followedId: userId }] });
+  await collections.userAchievements.deleteMany({ userId });
+  await collections.contributionEvents.deleteMany({ userId });
+  await collections.moderationAppeals.deleteMany({ appellantId: userId });
   await collections.saved.deleteMany({ userId });
   await collections.collections.deleteMany({ userId });
   await collections.collectionItems.deleteMany({ userId });
@@ -1520,8 +1612,15 @@ app.get('/api/categories', async (_req, res) => {
 });
 
 app.get('/api/places', async (req, res) => {
-  const status = req.query.status || 'published';
-  const rows = await collections.places.find({ status }).limit(Number(req.query.limit || 200)).toArray();
+  const user = getUserFromRequest(req);
+  const role = user ? await roleForUser(user.id) : null;
+  const isStaff = ['moderator', 'administrator'].includes(role);
+  const requestedStatus = String(req.query.status || 'published');
+  const status = isStaff && ['draft', 'published', 'suspended', 'archived'].includes(requestedStatus)
+    ? requestedStatus
+    : 'published';
+  const limit = Math.min(200, Math.max(1, Number.isFinite(Number(req.query.limit)) ? Math.floor(Number(req.query.limit)) : 200));
+  const rows = await collections.places.find({ status }).limit(limit).toArray();
   const normalized = await Promise.all(rows.map(publicPlace));
   res.json(normalized);
 });
@@ -1537,8 +1636,8 @@ app.get('/api/places/:id', async (req, res) => {
 
 app.post('/api/search', async (req, res) => {
   const query = String(req.body.query || '').trim();
-  const page = Number(req.body.page || 0);
-  const pageSize = Math.min(50, Number(req.body.pageSize || 12));
+  const page = Math.max(0, Number.isFinite(Number(req.body.page)) ? Math.floor(Number(req.body.page)) : 0);
+  const pageSize = Math.min(50, Math.max(1, Number.isFinite(Number(req.body.pageSize)) ? Math.floor(Number(req.body.pageSize)) : 12));
   const category = req.body.filters?.category;
   const location = req.body.filters?.location;
   const filter = { status: 'published' };
@@ -1659,14 +1758,17 @@ app.post('/api/reviews', requireAuth, async (req, res) => {
   const role = await roleForUser(req.authUser.id);
   if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public reviews.' });
   const placeId = String(req.body.placeId || req.body.target_place_id || '');
-  if (!await collections.places.findOne({ _id: toObjectId(placeId), status: 'published' })) {
+  const placeObjectId = toObjectId(placeId);
+  if (!placeObjectId || !await collections.places.findOne({ _id: placeObjectId, status: 'published' })) {
     return res.status(404).json({ message: 'Published place not found.' });
   }
-  const title = String(req.body.reviewTitle || req.body.review_title || '').trim();
-  const body = String(req.body.reviewBody || req.body.review_body || '').trim();
+  const title = String(req.body.reviewTitle || req.body.review_title || '').trim().slice(0, 160);
+  const body = String(req.body.reviewBody || req.body.review_body || '').trim().slice(0, 5000);
   const rating = Number(req.body.experienceRating || req.body.experience_rating);
-  if (title.length < 4 || body.length < 30 || rating < 1 || rating > 5) {
-    return res.status(400).json({ message: 'Provide a 4-character title, a 30-character experience and a rating from 1 to 5.' });
+  const qualityError = validateReviewQuality(title, body);
+  if (qualityError) return res.status(400).json({ message: qualityError });
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return res.status(400).json({ message: 'Select a whole-number rating from 1 to 5.' });
   }
   const existing = await collections.reviews.findOne({ placeId, authorId: req.authUser.id });
   if (existing) return res.status(409).json({ message: 'You have already submitted a review for this place.' });
@@ -1690,17 +1792,23 @@ app.post('/api/reviews', requireAuth, async (req, res) => {
 });
 
 app.post('/api/reports', requireAuth, async (req, res) => {
+  const reason = String(req.body?.reason || '').trim().slice(0, 80);
+  if (!reason) return res.status(400).json({ message: 'Select a report reason.' });
+  const evidenceUrl = req.body?.evidenceUrl ? sanitizeExternalUrl(req.body.evidenceUrl) : null;
+  if (req.body?.evidenceUrl && !evidenceUrl) {
+    return res.status(400).json({ message: 'Evidence URL must use http or https.' });
+  }
   const reportId = randomUUID();
   const createdAt = new Date();
   await collections.reports.insertOne({
     _id: reportId,
     reporterId: req.authUser.id,
-    reviewId: req.body.reviewId || null,
-    placeId: req.body.placeId || null,
-    commentId: req.body.commentId || null,
-    reason: req.body.reason,
-    details: req.body.details || '',
-    evidenceUrl: req.body.evidenceUrl || null,
+    reviewId: req.body.reviewId ? String(req.body.reviewId) : null,
+    placeId: req.body.placeId ? String(req.body.placeId) : null,
+    commentId: req.body.commentId ? String(req.body.commentId) : null,
+    reason,
+    details: String(req.body.details || '').trim().slice(0, 2000),
+    evidenceUrl,
     status: 'open',
     createdAt,
   });
@@ -1968,6 +2076,9 @@ app.post('/api/rpc/:name', async (req, res) => {
     if (targetUserId === req.authUser.id && targetRole === 'administrator' && !enableRole) {
       return res.status(400).json({ message: 'You cannot remove your own administrator role.' });
     }
+    if (!await collections.users.findOne({ _id: targetUserId })) {
+      return res.status(404).json({ message: 'Target account not found.' });
+    }
     if (enableRole) {
       await collections.roles.updateOne(
         { userId: targetUserId, role: targetRole },
@@ -2130,9 +2241,15 @@ app.post('/api/rpc/:name', async (req, res) => {
     const targetUserId = String(req.body.target_user_id || '');
     const actionType = String(req.body.action_type || '');
     const reason = String(req.body.action_reason || '').trim();
-    const hours = req.body.restriction_hours ?? null;
+    const hours = req.body.restriction_hours == null ? null : Number(req.body.restriction_hours);
     if (!['warn_user', 'restrict_user'].includes(actionType) || reason.length < 10) {
       return res.status(400).json({ message: 'Choose a valid action and provide a reason of at least 10 characters.' });
+    }
+    if (hours !== null && (!Number.isFinite(hours) || hours <= 0 || hours > 8760)) {
+      return res.status(400).json({ message: 'Restriction duration must be between 1 and 8760 hours.' });
+    }
+    if (!await collections.users.findOne({ _id: targetUserId })) {
+      return res.status(404).json({ message: 'Target account not found.' });
     }
     const actionId = randomUUID();
     const now = new Date();
@@ -2144,7 +2261,7 @@ app.post('/api/rpc/:name', async (req, res) => {
       targetType: 'user',
       targetId: targetUserId,
       restrictionHours: hours,
-      expiresAt: hours ? new Date(Date.now() + Number(hours) * 3600 * 1000) : null,
+      expiresAt: hours ? new Date(Date.now() + hours * 3600 * 1000) : null,
       reason,
       createdAt: now,
     });
@@ -2190,7 +2307,10 @@ app.post('/api/rpc/:name', async (req, res) => {
   if (name === 'submit_moderation_appeal') {
     const targetActionId = String(req.body.target_action_id || '');
     const appealReason = String(req.body.appeal_text || '').trim();
-    const evidenceUrl = req.body.evidence_link ? String(req.body.evidence_link).trim() : null;
+    const evidenceUrl = req.body.evidence_link ? sanitizeExternalUrl(req.body.evidence_link) : null;
+    if (req.body.evidence_link && !evidenceUrl) {
+      return res.status(400).json({ message: 'Evidence link must use http or https.' });
+    }
     if (!targetActionId || appealReason.length < 20) {
       return res.status(400).json({ message: 'Provide an explanation of at least 20 characters.' });
     }
@@ -2332,15 +2452,19 @@ app.post('/api/rpc/:name', async (req, res) => {
   if (name === 'edit_review') {
     const review = await collections.reviews.findOne({ _id: req.body.target_review_id, authorId: req.authUser.id });
     if (!review) return res.status(403).json({ message: 'You can only edit your own review.' });
-    const title = String(req.body.review_title || '').trim();
-    const body = String(req.body.review_body || '').trim();
+    const title = String(req.body.review_title || '').trim().slice(0, 160);
+    const body = String(req.body.review_body || '').trim().slice(0, 5000);
+    const rating = Number(req.body.experience_rating);
     const qualityError = validateReviewQuality(title, body);
     if (qualityError) return res.status(400).json({ message: qualityError });
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ message: 'Select a whole-number rating from 1 to 5.' });
+    }
     await collections.reviews.updateOne({ _id: review._id }, {
       $set: {
         title,
         body,
-        overallRating: Number(req.body.experience_rating),
+        overallRating: rating,
         visitDate: req.body.date_visited || null,
         visitPeriod: req.body.review_visit_period || null,
         status: 'pending',
@@ -2675,12 +2799,12 @@ app.post('/api/rpc/:name', async (req, res) => {
     if (!await collections.places.findOne({ _id: toObjectId(placeId), status: 'published' })) {
       return res.status(404).json({ message: 'Published place not found.' });
     }
-    const title = String(req.body.review_title || '').trim();
-    const body = String(req.body.review_body || '').trim();
+    const title = String(req.body.review_title || '').trim().slice(0, 160);
+    const body = String(req.body.review_body || '').trim().slice(0, 5000);
     const rating = Number(req.body.experience_rating);
     const qualityError = validateReviewQuality(title, body);
-    if (qualityError || rating < 1 || rating > 5) {
-      return res.status(400).json({ message: qualityError || 'Select a valid rating from 1 to 5.' });
+    if (qualityError || !Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ message: qualityError || 'Select a whole-number rating from 1 to 5.' });
     }
     if (await collections.reviews.findOne({ placeId, authorId: req.authUser.id })) {
       return res.status(409).json({ message: 'You have already submitted a review for this place.' });
@@ -2963,12 +3087,27 @@ app.post('/api/data/query', async (req, res) => {
     if (operation === 'upsert') {
       if (!user) return res.status(401).json({ message: 'Sign in to continue.' });
       if (table === 'notification_preferences') {
+        const allowedPrefKeys = [
+          'in_app_helpful_votes',
+          'in_app_replies',
+          'in_app_follows',
+          'email_review_updates',
+          'email_replies',
+          'email_place_updates',
+          'product_announcements',
+        ];
+        const safePrefs = {};
+        if (payload && typeof payload === 'object') {
+          for (const key of allowedPrefKeys) {
+            if (Object.hasOwn(payload, key)) safePrefs[key] = Boolean(payload[key]);
+          }
+        }
         await collections.notificationPreferences.updateOne(
           { userId: user.id },
-          { $set: { ...payload, userId: user.id, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+          { $set: { ...safePrefs, userId: user.id, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
           { upsert: true },
         );
-        return res.json({ data: [payload], error: null });
+        return res.json({ data: [{ ...safePrefs, user_id: user.id }], error: null });
       }
       return res.status(400).json({ message: `Upsert for ${table} is not available in the Mongo backend.` });
     }
@@ -3119,12 +3258,16 @@ app.post('/api/data/query', async (req, res) => {
           updatedAt: new Date(),
         });
       } else if (table === 'review_votes') {
+        const reviewId = String(payload?.review_id || '');
+        const review = await collections.reviews.findOne({ _id: reviewId, status: 'published' });
+        if (!review) return res.status(404).json({ message: 'Published review not found.' });
+        if (review.authorId === user.id) return res.status(403).json({ message: 'You cannot vote on your own review.' });
         const result = await collections.reviewVotes.updateOne(
-          { reviewId: payload.review_id, userId: user.id },
-          { $setOnInsert: { reviewId: payload.review_id, userId: user.id, vote: 'like', createdAt: new Date() } },
+          { reviewId, userId: user.id },
+          { $setOnInsert: { reviewId, userId: user.id, vote: 'like', createdAt: new Date() } },
           { upsert: true },
         );
-        if (result.upsertedCount) await syncReviewVoteCounts(String(payload.review_id));
+        if (result.upsertedCount) await syncReviewVoteCounts(reviewId);
       } else if (table === 'collections') {
         const now = new Date();
         const result = await collections.collections.insertOne({
@@ -3194,7 +3337,10 @@ app.post('/api/data/query', async (req, res) => {
       if (table === 'profiles') {
         await collections.profiles.updateOne({ _id: user.id }, { $set: profileUpdates(payload) });
       } else if (table === 'saved_places') {
-        await collections.saved.updateOne({ userId: user.id, placeId: filters.place_id }, { $set: { privateNote: payload.private_note || '' } });
+        await collections.saved.updateOne(
+          { userId: user.id, placeId: String(filters.place_id || '') },
+          { $set: { privateNote: String(payload?.private_note || '').slice(0, 2000) } },
+        );
       } else if (table === 'collections') {
         const updates = { updatedAt: new Date() };
         if (payload.name !== undefined) updates.name = String(payload.name);
@@ -3224,11 +3370,13 @@ app.post('/api/data/query', async (req, res) => {
       }] : [], error: null });
     }
     if (table === 'community_guideline_history') {
+      const role = user ? await roleForUser(user.id) : null;
+      const isAdmin = role === 'administrator';
       const rows = await collections.guidelineHistory.find({}).sort({ version: -1 }).limit(20).toArray();
       return res.json({ data: rows.map((row) => ({
         id: row._id,
         version: row.version,
-        changed_by: row.changedBy,
+        changed_by: isAdmin ? row.changedBy : null,
         reason: row.reason,
         created_at: row.createdAt,
       })), error: null });
@@ -3340,10 +3488,13 @@ app.post('/api/data/query', async (req, res) => {
       const role = user ? await roleForUser(user.id) : null;
       const isStaff = ['moderator', 'administrator'].includes(role);
       const filter = {};
-      if (filters.status) filter.status = filters.status;
-      else if (!isStaff) filter.status = 'published';
-      if (filters.id) filter._id = toObjectId(filters.id) || filters.id;
-      if (filters.slug) filter.slug = filters.slug;
+      if (isStaff && filters.status && ['draft', 'published', 'suspended', 'archived'].includes(String(filters.status))) {
+        filter.status = String(filters.status);
+      } else {
+        filter.status = 'published';
+      }
+      if (filters.id) filter._id = toObjectId(filters.id) || String(filters.id);
+      if (filters.slug) filter.slug = String(filters.slug);
       const limit = Math.min(500, Math.max(1, Number(range?.end != null ? (range.end - (range.start || 0) + 1) : 200)));
       const rows = await collections.places.find(filter).sort({ updatedAt: -1 }).limit(limit).toArray();
       return res.json({ data: await Promise.all(rows.map(publicPlace)), error: null, count: rows.length });
@@ -3420,10 +3571,14 @@ app.post('/api/data/query', async (req, res) => {
       return res.json({ data, error: null });
     }
     if (table === 'user_roles') {
-      if (filters.user_id) {
-        const rows = await collections.roles.find({ userId: filters.user_id }).toArray();
-        return res.json({ data: rows.map((row) => ({ role: row.role })), error: null });
+      if (!user) return res.status(401).json({ message: 'Sign in to continue.' });
+      const targetUserId = filters.user_id ? String(filters.user_id) : '';
+      const role = await roleForUser(user.id);
+      if (!targetUserId || (targetUserId !== user.id && role !== 'administrator')) {
+        return res.status(403).json({ message: 'You can only view your own account roles.' });
       }
+      const rows = await collections.roles.find({ userId: targetUserId }).toArray();
+      return res.json({ data: rows.map((row) => ({ role: row.role })), error: null });
     }
     if (table === 'comments') {
       const role = user ? await roleForUser(user.id) : null;
@@ -3785,7 +3940,8 @@ app.post('/api/data/query', async (req, res) => {
     }
     return res.json({ data: [], error: null, count: 0 });
   } catch (error) {
-    res.status(500).json({ message: error.message || 'Database request failed.' });
+    console.error('[LENS] Data query failed:', { table, operation, error: error?.message });
+    res.status(500).json({ message: 'Database request failed.' });
   }
 });
 
@@ -3804,9 +3960,13 @@ app.post('/api/uploads/:bucket/remove', requireAuth, async (req, res) => {
   if (!['place-media', 'review-media', 'profile-photos'].includes(bucket)) {
     return res.status(400).json({ message: 'Unsupported image collection.' });
   }
-  if (!Array.isArray(req.body.paths)) return res.status(400).json({ message: 'Provide image paths to remove.' });
+  if (!Array.isArray(req.body.paths) || req.body.paths.length > 20) {
+    return res.status(400).json({ message: 'Provide up to 20 image paths to remove.' });
+  }
   const removed = [];
-  for (const objectPath of req.body.paths) {
+  for (const rawPath of req.body.paths) {
+    if (typeof rawPath !== 'string' || !rawPath.startsWith('/uploads/') || rawPath.includes('..')) continue;
+    const objectPath = rawPath;
     const upload = await collections.uploads.findOne({ _id: objectPath, userId: req.authUser.id, bucket });
     if (!upload) continue;
     const [placeMedia, suggestionMedia, reviewMedia] = await Promise.all([
@@ -3818,7 +3978,11 @@ app.post('/api/uploads/:bucket/remove', requireAuth, async (req, res) => {
       || (reviewMedia && reviewMedia.status !== 'pending')) {
       return res.status(409).json({ message: 'Published photos cannot be removed through this upload request.' });
     }
-    await removeStoredFile(path.resolve(uploadDir, upload.fileName));
+    const targetPath = path.resolve(uploadDir, path.basename(String(upload.fileName || '')));
+    if (!targetPath.startsWith(uploadDir + path.sep)) {
+      return res.status(403).json({ message: 'Invalid upload file reference.' });
+    }
+    await removeStoredFile(targetPath);
     await Promise.all([
       collections.suggestionMedia.deleteOne({ objectPath, uploadedBy: req.authUser.id, status: 'pending' }),
       collections.reviewMedia.deleteOne({ objectPath, uploadedBy: req.authUser.id, status: 'pending' }),
@@ -3829,7 +3993,15 @@ app.post('/api/uploads/:bucket/remove', requireAuth, async (req, res) => {
   return res.json({ data: removed });
 });
 
-app.post('/api/uploads/:bucket', requireAuth, storage.single('file'), async (req, res) => {
+app.post('/api/uploads/:bucket', requireAuth, (req, res, next) => {
+  storage.single('file')(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ message: 'Uploaded image exceeds the maximum allowed file size (15 MB).' });
+    }
+    return res.status(400).json({ message: 'Upload a valid JPG, PNG or WebP image.' });
+  });
+}, async (req, res) => {
   if (!['place-media', 'review-media', 'profile-photos'].includes(req.params.bucket)) {
     if (req.file) await removeStoredFile(req.file.path);
     return res.status(400).json({ message: 'Unsupported image collection.' });
@@ -3852,6 +4024,10 @@ app.post('/api/uploads/:bucket', requireAuth, storage.single('file'), async (req
   const fileName = `${randomUUID()}${extension}`;
   const objectPath = `/uploads/${fileName}`;
   const target = path.resolve(uploadDir, fileName);
+  if (!target.startsWith(uploadDir + path.sep)) {
+    await removeStoredFile(req.file.path);
+    return res.status(403).json({ message: 'Invalid upload destination.' });
+  }
   try {
     await writeFile(target, contents);
     await unlink(req.file.path);
@@ -3874,13 +4050,14 @@ app.post('/api/uploads/:bucket', requireAuth, storage.single('file'), async (req
 
 app.post('/api/uploads/:bucket/signed-url', async (req, res) => {
   const { bucket } = req.params;
-  const objectPath = req.body.path;
+  const objectPath = req.body?.path;
   if (!['place-media', 'review-media', 'profile-photos'].includes(bucket)) {
     return res.status(400).json({ message: 'Unsupported image collection.' });
   }
-  const storedUpload = typeof objectPath === 'string'
-    ? await collections.uploads.findOne({ _id: objectPath, bucket })
-    : null;
+  if (typeof objectPath !== 'string' || !objectPath.startsWith('/uploads/') || objectPath.includes('..') || objectPath.includes('\\')) {
+    return res.status(400).json({ message: 'Invalid image path.' });
+  }
+  const storedUpload = await collections.uploads.findOne({ _id: objectPath, bucket });
   if (!storedUpload) return res.status(404).json({ message: 'Uploaded image not found.' });
   const user = getUserFromRequest(req);
   const isPublic = bucket === 'place-media'
@@ -3902,7 +4079,11 @@ app.post('/api/uploads/:bucket/signed-url', async (req, res) => {
 });
 
 app.get('/uploads/:fileName', async (req, res) => {
-  const objectPath = `/uploads/${req.params.fileName}`;
+  const rawName = String(req.params.fileName || '');
+  if (!rawName || rawName.includes('..') || rawName.includes('/') || rawName.includes('\\') || path.basename(rawName) !== rawName) {
+    return res.status(400).end();
+  }
+  const objectPath = `/uploads/${rawName}`;
   const upload = await collections.uploads.findOne({ _id: objectPath });
   if (!upload) return res.status(404).end();
   const isPublic = upload.bucket === 'place-media'
@@ -3930,6 +4111,8 @@ app.get('/uploads/:fileName', async (req, res) => {
   }
   const resolved = path.resolve(uploadDir, path.basename(upload.fileName));
   if (!resolved.startsWith(uploadDir + path.sep)) return res.status(403).end();
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', 'inline');
   res.type(upload.mimeType);
   return res.sendFile(resolved);
 });

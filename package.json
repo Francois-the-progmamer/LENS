@@ -12,7 +12,12 @@
     "seed:mongo:accounts": "node server/seed-accounts.mjs",
     "build": "vite build",
     "preview": "vite build && node server/index.mjs",
-    "test:db": "node scripts/test-database.mjs"
+    "check:config": "node scripts/check-config.mjs",
+    "test:staff": "node scripts/test-staff-bootstrap.mjs",
+    "test:api": "node scripts/test-api-security.mjs",
+    "test:proxy": "node scripts/test-proxy-smoke.mjs",
+    "test:db": "node scripts/test-database.mjs",
+    "test:all": "npm run check:config && npm run test:staff && npm run test:api && npm run test:proxy && npm run test:db"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.1",

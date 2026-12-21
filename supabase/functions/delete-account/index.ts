@@ -1,7 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
 const allowedOrigins = new Set(
-  (Deno.env.get('LENS_ALLOWED_ORIGINS') || 'http://localhost:5173,http://localhost:4173')
+  (Deno.env.get('LENS_ALLOWED_ORIGINS') || '')
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean),
@@ -11,8 +11,10 @@ function responseHeaders(origin: string | null) {
   const headers = new Headers({
     'Access-Control-Allow-Headers': 'authorization, apikey, content-type',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Vary': 'Origin',
+    'Cache-Control': 'no-store',
     'Content-Type': 'application/json',
+    'Vary': 'Origin',
+    'X-Content-Type-Options': 'nosniff',
   });
   if (origin && allowedOrigins.has(origin)) {
     headers.set('Access-Control-Allow-Origin', origin);
@@ -26,13 +28,19 @@ function decodeClaims(token: string): Record<string, unknown> | null {
     if (!payload) return null;
     const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
     const bytes = Uint8Array.from(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')), (char) => char.charCodeAt(0));
-    return JSON.parse(new TextDecoder().decode(bytes));
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
   } catch {
     return null;
   }
 }
 
-async function listUserFiles(userId: string, bucket: ReturnType<ReturnType<typeof createClient>['storage']['from']>) {
+const MAX_LIST_DEPTH = 6;
+
+async function listUserFiles(
+  userId: string,
+  bucket: ReturnType<ReturnType<typeof createClient>['storage']['from']>,
+) {
   const paths: string[] = [];
   const listDirectory = async (path: string) => {
     const entries: Array<{ name: string; id: string | null }> = [];
@@ -47,20 +55,26 @@ async function listUserFiles(userId: string, bucket: ReturnType<ReturnType<typeo
       if ((data || []).length < 100) return entries;
     }
   };
-  const folders = await listDirectory(userId);
 
-  for (const entry of folders) {
-    const path = `${userId}/${entry.name}`;
-    if (entry.id) {
-      paths.push(path);
-      continue;
+  const walk = async (prefix: string, depth: number) => {
+    if (depth > MAX_LIST_DEPTH) {
+      throw new Error('User storage directory depth exceeded cleanup limit.');
     }
+    const entries = await listDirectory(prefix);
+    for (const entry of entries) {
+      if (!entry.name || entry.name === '.' || entry.name === '..' || entry.name.includes('/')) {
+        continue;
+      }
+      const fullPath = `${prefix}/${entry.name}`;
+      if (entry.id) {
+        paths.push(fullPath);
+      } else {
+        await walk(fullPath, depth + 1);
+      }
+    }
+  };
 
-    const children = await listDirectory(path);
-    for (const child of children) {
-      if (child.id) paths.push(`${path}/${child.name}`);
-    }
-  }
+  await walk(userId, 0);
   return paths;
 }
 
@@ -82,22 +96,14 @@ Deno.serve(async (request) => {
     return new Response(JSON.stringify({ error: 'authentication_required' }), { status: 401, headers });
   }
 
-  let body: { confirmation?: string };
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
     return new Response(JSON.stringify({ error: 'invalid_json' }), { status: 400, headers });
   }
-  if (body.confirmation !== 'DELETE MY ACCOUNT') {
+  if (!body || typeof body !== 'object' || (body as Record<string, unknown>).confirmation !== 'DELETE MY ACCOUNT') {
     return new Response(JSON.stringify({ error: 'confirmation_phrase_required' }), { status: 400, headers });
-  }
-
-  const token = tokenMatch[1];
-  const claims = decodeClaims(token);
-  const authTime = typeof claims?.auth_time === 'number' ? claims.auth_time : 0;
-  const now = Math.floor(Date.now() / 1000);
-  if (!authTime || authTime > now + 60 || now - authTime > 600) {
-    return new Response(JSON.stringify({ error: 'recent_authentication_required' }), { status: 401, headers });
   }
 
   const projectUrl = Deno.env.get('SUPABASE_URL');
@@ -106,12 +112,22 @@ Deno.serve(async (request) => {
     return new Response(JSON.stringify({ error: 'account_deletion_service_not_configured' }), { status: 503, headers });
   }
 
+  const token = tokenMatch[1];
   const admin = createClient(projectUrl, serviceKey, {
     auth: { autoRefreshToken: false, persistSession: false },
   });
+
+  // Verify the JWT with Supabase Auth before trusting any decoded claim.
   const { data: userData, error: userError } = await admin.auth.getUser(token);
-  if (userError || !userData.user || claims?.sub !== userData.user.id) {
+  const claims = decodeClaims(token);
+  if (userError || !userData.user || !claims || claims.sub !== userData.user.id) {
     return new Response(JSON.stringify({ error: 'invalid_session' }), { status: 401, headers });
+  }
+
+  const authTime = typeof claims.auth_time === 'number' ? claims.auth_time : 0;
+  const now = Math.floor(Date.now() / 1000);
+  if (!authTime || authTime > now + 60 || now - authTime > 600) {
+    return new Response(JSON.stringify({ error: 'recent_authentication_required' }), { status: 401, headers });
   }
 
   const { error: auditError } = await admin.from('security_events').insert({
