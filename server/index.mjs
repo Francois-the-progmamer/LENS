@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import compression from 'compression';
 import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
@@ -188,20 +189,72 @@ function escapeRegex(value) {
 }
 
 app.disable('x-powered-by');
+app.use(compression());
+
+const strictFrame = process.env.LENS_STRICT_FRAME === 'true';
+const frameAncestors = strictFrame
+  ? ["'none'"]
+  : ["'self'", 'https://aistudio.google.com', 'https://*.google.com'];
+
 app.use(helmet({
-  crossOriginResourcePolicy: false,
-  contentSecurityPolicy: false,
-  xFrameOptions: false,
-}));
-app.use(cors({
-  origin(origin, callback) {
-    if (!origin || !isProduction || allowedOrigins.size === 0 || allowedOrigins.has(origin) || isAllowedRequestOrigin(origin)) {
-      return callback(null, true);
-    }
-    return callback(null, false);
+  crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+  crossOriginResourcePolicy: { policy: 'same-site' },
+  referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+  xFrameOptions: strictFrame ? { action: 'deny' } : false,
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'", 'https://apis.google.com', 'https://www.gstatic.com'],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https://*.tile.openstreetmap.org', 'https://*.googleusercontent.com', 'https://images.unsplash.com'],
+      connectSrc: [
+        "'self'",
+        'https://identitytoolkit.googleapis.com',
+        'https://securetoken.googleapis.com',
+        'https://www.googleapis.com',
+        'https://*.firebaseio.com',
+        'https://*.tile.openstreetmap.org',
+      ],
+      frameSrc: ["'self'", 'https://*.firebaseapp.com', 'https://accounts.google.com'],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      frameAncestors,
+    },
   },
-  credentials: true,
 }));
+
+app.use((_req, res, next) => {
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
+
+const localDevOriginPattern = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+function isStrictAllowedOrigin(origin, req) {
+  if (!origin) return true;
+  if (allowedOrigins.has(origin)) return true;
+  if (isAllowedRequestOrigin(origin, req)) return true;
+  if (!isProduction && localDevOriginPattern.test(origin)) return true;
+  return false;
+}
+
+app.use((req, res, next) => {
+  const origin = req.get('origin');
+  if (!origin) return next();
+  if (isStrictAllowedOrigin(origin, req)) {
+    return cors({
+      origin,
+      credentials: true,
+    })(req, res, next);
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(403).end();
+  }
+  return next();
+});
 app.use(express.json({ limit: '2mb' }));
 app.use(cookieParser());
 app.use('/api', rateLimit({
@@ -274,6 +327,7 @@ const collections = {
   audit: db.collection('audit_logs'),
   guidelines: db.collection('community_guidelines'),
   guidelineHistory: db.collection('community_guideline_history'),
+  contactMessages: db.collection('contact_messages'),
 };
 
 await Promise.all([
@@ -404,6 +458,7 @@ async function publicPlace(place) {
     address: address ? [address] : [],
     contacts: contacts.map((item) => ({ kind: item.kind, value: item.value, is_public: item.isPublic })),
     opening_hours: openingHours,
+    opening_hours_verified_at: place.openingHoursVerifiedAt || null,
     photos: photos.map((item) => ({
       object_path: item.objectPath,
       alt_text: item.altText,
@@ -570,8 +625,38 @@ async function seedMinimumData() {
   if (usingMockDb || (!isProduction && await collections.users.countDocuments() === 0)) {
     await ensureAccount(db, 'admin@lens.place', process.env.LENS_ADMIN_PASSWORD || 'LensAdmin!2026', 'LENS Administrator', 'administrator');
     await ensureAccount(db, 'moderator@lens.place', process.env.LENS_MODERATOR_PASSWORD || 'LensModeration!2026', 'LENS Moderator', 'moderator');
-    await ensureAccount(db, 'member@lens.place', 'LensMember!2026', 'LENS Test Member', 'registered_user');
   }
+
+  // Purge legacy test account and any test/gibberish reviews from local store or initial database
+  const testUsers = await collections.users.find({
+    $or: [
+      { email: 'member@lens.place' },
+      { email: /^lens-test-/i },
+    ],
+  }).toArray();
+  for (const testUser of testUsers) {
+    const testReviews = await collections.reviews.find({ authorId: testUser._id }).toArray();
+    for (const review of testReviews) {
+      await collections.ratings.deleteMany({ reviewId: review._id });
+      await collections.reviewVotes.deleteMany({ reviewId: review._id });
+      await collections.reviewMedia.deleteMany({ reviewId: review._id });
+      await collections.comments.deleteMany({ reviewId: review._id });
+      await collections.reviews.deleteOne({ _id: review._id });
+    }
+    await collections.roles.deleteMany({ userId: testUser._id });
+    await collections.profiles.deleteMany({ _id: testUser._id });
+    await collections.saved.deleteMany({ userId: testUser._id });
+    await collections.users.deleteOne({ _id: testUser._id });
+  }
+
+  const dailyHours = (opensAt, closesAt, closedDays = []) => [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
+    weekday,
+    is_closed: closedDays.includes(weekday),
+    all_day: false,
+    opens_at: closedDays.includes(weekday) ? null : opensAt,
+    closes_at: closedDays.includes(weekday) ? null : closesAt,
+    closes_next_day: false,
+  }));
 
   if (usingMockDb || await collections.places.countDocuments() === 0) {
     const subcategoriesByRoot = {
@@ -597,52 +682,225 @@ async function seedMinimumData() {
     }
 
     const launchPlaces = [
-      ['Eat & drink', 'cafes', 'Chez Inzo', 'A relaxed Kigali cafe known for local coffee and quiet garden seating.', 'KG 7 Avenue', 'Nyarugenge', 'RW', -1.9498, 30.0619],
-      ['Eat & drink', 'restaurants', 'Heaven Restaurant Kigali', 'Contemporary Rwandan dining with views over Kigali.', 'KN 29 Street', 'Kacyiru', 'RW', -1.9571, 30.0686],
-      ['Eat & drink', 'bakeries', 'Brioche & Butter', 'Neighborhood bakery offering fresh bread and pastries.', 'KN 5 Road', 'Nyarugenge', 'RW', -1.9441, 30.0619],
-      ['Stay', 'hotels', 'Kigali View Hotel', 'Comfortable city hotel with practical transport links.', 'KN 1 Road', 'Nyarugenge', 'RW', -1.9511, 30.0588],
-      ['Health', 'clinics', 'Kigali Family Clinic', 'Community primary-care clinic for routine appointments.', 'KN 2 Street', 'Kigali', 'RW', -1.9536, 30.0642],
-      ['Learn', 'training', 'Kigali Tech Workshop', 'Hands-on short courses in practical digital skills.', 'KN 8 Road', 'Nyarugenge', 'RW', -1.9475, 30.0595],
-      ['Shop', 'markets', 'Kimironko Market', 'Large local market for produce, crafts and daily goods.', 'KN 100 Street', 'Gasabo', 'RW', -1.9479, 30.1257],
-      ['Explore', 'parks', 'Nyandungu Eco Park', 'Urban wetland park with walking trails and wildlife.', 'KG 35 Avenue', 'Kicukiro', 'RW', -1.9642, 30.1456],
-      ['Explore', 'galleries', 'Inema Arts Gallery', 'Contemporary art exhibitions and community workshops.', 'KN 8 Avenue', 'Kacyiru', 'RW', -1.9399, 30.0884],
-      ['Get around', 'bus', 'Kigali Central Bus Terminal', 'Main public-transport terminal for city and regional routes.', 'KN 1 Street', 'Nyarugenge', 'RW', -1.9448, 30.0574],
-      ['More places', 'community-centres', 'Kigali Community Library', 'Public library and learning space with community events.', 'KN 6 Avenue', 'Nyarugenge', 'RW', -1.9412, 30.0851],
+      {
+        rootName: 'Eat & drink', subSlug: 'cafes', name: 'Chez Inzo',
+        description: 'A relaxed Kigali garden cafe known for single-origin Rwandan pour-over coffee, light brunch plates, and calm shaded seating.',
+        addressLine1: 'KG 7 Avenue', locality: 'Kacyiru', district: 'Gasabo', countryCode: 'RW',
+        latitude: -1.9415, longitude: 30.0897,
+        coverImageUrl: '/assets/places/chez-inzo.jpg',
+        imageAlt: 'Shaded garden terrace with Rwandan pour-over coffee at Chez Inzo',
+        priceLevel: 2, features: ['Outdoor seating', 'Wi-Fi', 'Specialty coffee', 'Quiet workspace'],
+        operatingStatus: 'open', phone: '+250 788 300 112', websiteUrl: '',
+        hours: dailyHours('07:30', '19:30'),
+      },
+      {
+        rootName: 'Eat & drink', subSlug: 'restaurants', name: 'Heaven Restaurant Kigali',
+        description: 'Contemporary farm-to-table Rwandan dining set on a landscaped Kiyovu terrace overlooking Kigali’s hillsides.',
+        addressLine1: 'KN 29 Street, No. 7', locality: 'Kiyovu', district: 'Nyarugenge', countryCode: 'RW',
+        latitude: -1.9547, longitude: 30.0628,
+        coverImageUrl: '/assets/places/heaven-restaurant.jpg',
+        imageAlt: 'Open-air garden restaurant terrace overlooking Kigali hills at Heaven Restaurant',
+        priceLevel: 3, features: ['Hillside terrace', 'Reservations recommended', 'Vegetarian options', 'Cocktail bar'],
+        operatingStatus: 'open', phone: '+250 788 486 581', websiteUrl: 'https://heavenrwanda.com',
+        hours: dailyHours('07:00', '22:00'),
+      },
+      {
+        rootName: 'Eat & drink', subSlug: 'bakeries', name: 'Brioche & Butter',
+        description: 'Neighborhood artisan bakery and cafe serving morning croissants, sourdough loaves, and espresso.',
+        addressLine1: 'KN 5 Road', locality: 'Nyarugenge', district: 'Nyarugenge', countryCode: 'RW',
+        latitude: -1.9441, longitude: 30.0619,
+        coverImageUrl: '/assets/places/brioche-and-butter.jpg',
+        imageAlt: 'Sunlit bakery counter with fresh croissants and sourdough loaves at Brioche & Butter',
+        priceLevel: 2, features: ['Fresh pastries', 'Takeaway', 'Espresso bar', 'Breakfast'],
+        operatingStatus: 'open', phone: '+250 788 305 240', websiteUrl: '',
+        hours: dailyHours('07:00', '18:30'),
+      },
+      {
+        rootName: 'Stay', subSlug: 'hotels', name: 'Kigali View Hotel',
+        description: 'Comfortable city hotel in central Nyarugenge with practical transport links, terrace dining, and hillside views.',
+        addressLine1: 'KN 1 Road', locality: 'Nyarugenge', district: 'Nyarugenge', countryCode: 'RW',
+        latitude: -1.9511, longitude: 30.0588,
+        coverImageUrl: '/assets/places/kigali-view-hotel.svg',
+        imageAlt: 'Illustrated facade of Kigali View Hotel at dusk',
+        priceLevel: 2, features: ['Airport shuttle', 'Wi-Fi', 'Breakfast included', 'Parking'],
+        operatingStatus: 'open', phone: '+250 788 310 440', websiteUrl: '',
+        hours: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, is_closed: false, all_day: true, opens_at: null, closes_at: null, closes_next_day: false })),
+      },
+      {
+        rootName: 'Health', subSlug: 'clinics', name: 'Kigali Family Clinic',
+        description: 'Community primary-care clinic offering routine consultations, preventive screenings, and family health guidance.',
+        addressLine1: 'KN 2 Street', locality: 'Nyarugenge', district: 'Nyarugenge', countryCode: 'RW',
+        latitude: -1.9536, longitude: 30.0642,
+        coverImageUrl: '/assets/places/kigali-family-clinic.svg',
+        imageAlt: 'Illustrated courtyard pavilion of Kigali Family Clinic',
+        priceLevel: 2, features: ['Walk-ins welcome', 'Wheelchair accessible', 'Primary care', 'Lab services'],
+        operatingStatus: 'open', phone: '+250 788 400 218', websiteUrl: '',
+        hours: dailyHours('08:00', '18:00', [0]),
+      },
+      {
+        rootName: 'Learn', subSlug: 'training', name: 'Kigali Tech Workshop',
+        description: 'Collaborative digital-skills studio offering hands-on short courses, prototyping labs, and evening meetups.',
+        addressLine1: 'KN 8 Road', locality: 'Nyarugenge', district: 'Nyarugenge', countryCode: 'RW',
+        latitude: -1.9475, longitude: 30.0595,
+        coverImageUrl: '/assets/places/kigali-tech-workshop.svg',
+        imageAlt: 'Illustrated sunlit studio workspace at Kigali Tech Workshop',
+        priceLevel: 1, features: ['Coworking desks', 'High-speed Wi-Fi', 'Evening workshops', 'Beginner friendly'],
+        operatingStatus: 'open', phone: '+250 788 512 904', websiteUrl: '',
+        hours: dailyHours('08:30', '20:00', [0]),
+      },
+      {
+        rootName: 'Shop', subSlug: 'markets', name: 'Kimironko Market',
+        description: 'Kigali’s busiest covered market for fresh Rwandan produce, woven baskets, tailoring, kitenge fabrics, and household goods.',
+        addressLine1: 'KG 11 Avenue', locality: 'Kimironko', district: 'Gasabo', countryCode: 'RW',
+        latitude: -1.9479, longitude: 30.1257,
+        coverImageUrl: '/assets/places/kimironko-market.jpg',
+        imageAlt: 'Colorful produce baskets and kitenge fabrics inside Kimironko Market',
+        priceLevel: 1, features: ['Fresh produce', 'Handcrafts & textiles', 'Tailors on site', 'Cash & mobile money'],
+        operatingStatus: 'open', phone: '', websiteUrl: '',
+        hours: dailyHours('06:30', '20:00'),
+      },
+      {
+        rootName: 'Explore', subSlug: 'parks', name: 'Nyandungu Eco Park',
+        description: 'Restored urban wetland sanctuary with boardwalks, cycling paths, native botanical gardens, and birdwatching.',
+        addressLine1: 'KG 35 Avenue', locality: 'Nyandungu', district: 'Gasabo', countryCode: 'RW',
+        latitude: -1.9589, longitude: 30.1355,
+        coverImageUrl: '/assets/places/nyandungu-eco-park.jpg',
+        imageAlt: 'Timber boardwalk crossing calm wetland ponds at Nyandungu Eco Park',
+        priceLevel: 1, features: ['Walking trails', 'Birdwatching', 'Family friendly', 'Bike path'],
+        operatingStatus: 'open', phone: '+250 788 308 776', websiteUrl: 'https://nyandungupark.rw',
+        hours: dailyHours('06:00', '18:00'),
+      },
+      {
+        rootName: 'Explore', subSlug: 'galleries', name: 'Inema Arts Center',
+        description: 'Vibrant contemporary art gallery founded by Rwandan artists, hosting rotating exhibitions, workshops, and live performances.',
+        addressLine1: 'KG 563 Street', locality: 'Kacyiru', district: 'Gasabo', countryCode: 'RW',
+        latitude: -1.9399, longitude: 30.0884,
+        coverImageUrl: '/assets/places/inema-arts-gallery.svg',
+        imageAlt: 'Illustrated contemporary gallery wall at Inema Arts Center',
+        priceLevel: 1, features: ['Free admission', 'Local art', 'Workshops', 'Sculpture garden'],
+        operatingStatus: 'open', phone: '+250 783 086 385', websiteUrl: 'https://inemaartscenter.com',
+        hours: dailyHours('08:30', '18:30'),
+      },
+      {
+        rootName: 'Get around', subSlug: 'bus', name: 'Kigali Central Bus Terminal',
+        description: 'Primary downtown transit hub connecting city Tap&Go routes with intercity buses across Rwanda.',
+        addressLine1: 'KN 1 Street', locality: 'Nyabugogo', district: 'Nyarugenge', countryCode: 'RW',
+        latitude: -1.9448, longitude: 30.0574,
+        coverImageUrl: '/assets/places/kigali-central-bus-terminal.svg',
+        imageAlt: 'Illustrated modern transit canopy at Kigali Central Bus Terminal',
+        priceLevel: 1, features: ['City routes', 'Regional coaches', 'Tap&Go cards', 'Luggage assistance'],
+        operatingStatus: 'open', phone: '', websiteUrl: '',
+        hours: dailyHours('05:00', '22:00'),
+      },
+      {
+        rootName: 'More places', subSlug: 'community-centres', name: 'Kigali Community Library',
+        description: 'Welcoming public reading hall and community learning space with books, quiet study tables, and regular cultural events.',
+        addressLine1: 'KG 10 Avenue', locality: 'Kacyiru', district: 'Gasabo', countryCode: 'RW',
+        latitude: -1.9412, longitude: 30.0851,
+        coverImageUrl: '/assets/places/kigali-community-library.svg',
+        imageAlt: 'Illustrated sunlit arches and bookshelves at Kigali Community Library',
+        priceLevel: 1, features: ['Free reading room', 'Study tables', 'Wi-Fi', 'Community events'],
+        operatingStatus: 'open', phone: '+250 788 304 519', websiteUrl: '',
+        hours: dailyHours('09:00', '19:00', [0]),
+      },
     ];
-    for (const [rootName, subSlug, placeName, description, addressLine1, locality, countryCode, latitude, longitude] of launchPlaces) {
-      const root = await collections.categories.findOne({ name: rootName });
-      const sub = await collections.categories.findOne({ slug: subSlug });
+
+    const seededAt = new Date();
+    for (const item of launchPlaces) {
+      const root = await collections.categories.findOne({ name: item.rootName });
+      const sub = await collections.categories.findOne({ slug: item.subSlug });
       if (!root) continue;
-      const slug = placeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-      const existing = await collections.places.findOne({ slug });
-      if (existing) continue;
-      const placeId = new ObjectId();
-      await collections.places.insertOne({
-        _id: placeId,
+      const slug = item.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      const legacySlug = item.name === 'Inema Arts Center' ? 'inema-arts-gallery' : '';
+      let existing = await collections.places.findOne({ slug });
+      if (!existing && legacySlug) {
+        existing = await collections.places.findOne({ slug: legacySlug });
+      }
+      const placeDoc = {
         slug,
-        name: placeName,
-        alternateNames: [],
+        name: item.name,
+        alternateNames: legacySlug ? ['Inema Arts Gallery'] : [],
         categoryId: root._id.toHexString(),
         subcategoryId: sub?._id.toHexString() || null,
-        description,
+        description: item.description,
+        websiteUrl: item.websiteUrl || '',
+        coverImageUrl: item.coverImageUrl,
         status: 'published',
-        verificationStatus: 'unverified',
+        verificationStatus: 'community_listed',
         dataSource: 'launch_seed',
-        features: [],
-        operatingStatus: 'unknown',
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      });
-      await collections.addresses.insertOne({
-        placeId: placeId.toHexString(),
-        addressLine1,
-        locality,
-        district: locality,
-        region: '',
-        countryCode,
-        countryName: 'Rwanda',
-        latitude,
-        longitude,
+        features: item.features,
+        priceLevel: item.priceLevel,
+        operatingStatus: item.operatingStatus,
+        openingHoursVerifiedAt: seededAt,
+        updatedAt: seededAt,
+      };
+      let placeIdStr;
+      if (existing) {
+        placeIdStr = existing._id.toHexString();
+        await collections.places.updateOne({ _id: existing._id }, { $set: placeDoc });
+      } else {
+        const placeId = new ObjectId();
+        placeIdStr = placeId.toHexString();
+        await collections.places.insertOne({ _id: placeId, ...placeDoc, createdAt: seededAt });
+      }
+
+      await collections.addresses.updateOne(
+        { placeId: placeIdStr },
+        {
+          $set: {
+            placeId: placeIdStr,
+            addressLine1: item.addressLine1,
+            locality: item.locality,
+            district: item.district,
+            region: 'Kigali',
+            countryCode: item.countryCode,
+            countryName: 'Rwanda',
+            latitude: item.latitude,
+            longitude: item.longitude,
+          },
+        },
+        { upsert: true },
+      );
+
+      await collections.contacts.deleteMany({ placeId: placeIdStr });
+      if (item.phone) {
+        await collections.contacts.insertOne({
+          _id: `${placeIdStr}-phone`,
+          placeId: placeIdStr,
+          kind: 'phone',
+          value: item.phone,
+          isPublic: true,
+        });
+      }
+      if (item.websiteUrl) {
+        await collections.contacts.insertOne({
+          _id: `${placeIdStr}-website`,
+          placeId: placeIdStr,
+          kind: 'website',
+          value: item.websiteUrl,
+          isPublic: true,
+        });
+      }
+
+      await collections.hours.deleteMany({ placeId: placeIdStr });
+      for (const h of item.hours) {
+        await collections.hours.insertOne({
+          _id: `${placeIdStr}-h-${h.weekday}`,
+          placeId: placeIdStr,
+          ...h,
+        });
+      }
+
+      await collections.media.deleteMany({ placeId: placeIdStr, objectPath: { $regex: '^/assets/' } });
+      await collections.media.insertOne({
+        _id: `${placeIdStr}-cover`,
+        placeId: placeIdStr,
+        objectPath: item.coverImageUrl,
+        sourceUrl: item.coverImageUrl,
+        altText: item.imageAlt,
+        isCover: true,
+        status: 'published',
+        createdAt: seededAt,
       });
     }
   }
@@ -653,11 +911,6 @@ await seedMinimumData();
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
-    database: databaseName,
-    mongo: usingMockDb ? 'mock' : 'connected',
-    googleOAuthEnabled: isGoogleOAuthConfigured(),
-    googleAuthMode: googleAuthMode(),
-    emailDeliveryEnabled: isEmailConfigured(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -669,6 +922,116 @@ app.get('/api/auth/config', (_req, res) => {
     emailDeliveryEnabled: isEmailConfigured(),
   });
 });
+
+const contactLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 8,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { message: 'Too many messages sent recently. Please try again shortly.' },
+});
+
+app.post('/api/contact', contactLimiter, async (req, res) => {
+  const honeypot = String(req.body?.company || req.body?.website || '').trim();
+  if (honeypot) {
+    return res.status(200).json({ ok: true, id: 'accepted' });
+  }
+  const name = String(req.body?.name || '').trim().slice(0, 120);
+  const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254);
+  const topic = String(req.body?.topic || 'general').trim().toLowerCase().slice(0, 40);
+  const message = String(req.body?.message || '').trim().slice(0, 4000);
+  if (name.length < 2) return res.status(400).json({ message: 'Please enter your name.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Please enter a valid email address.' });
+  if (message.length < 15) return res.status(400).json({ message: 'Please include at least 15 characters in your message.' });
+
+  const id = randomUUID();
+  await collections.contactMessages.insertOne({
+    _id: id,
+    name,
+    email,
+    topic: ['general', 'safety', 'listing', 'partnership'].includes(topic) ? topic : 'general',
+    message,
+    status: 'received',
+    createdAt: new Date(),
+  });
+
+  let forwarded = false;
+  if (isEmailConfigured()) {
+    try {
+      const destination = topic === 'safety' ? 'safety@lens.place' : 'hello@lens.place';
+      await sendMail({
+        to: destination,
+        subject: `[LENS Contact · ${topic}] Message from ${name}`,
+        text: `From: ${name} <${email}>\nTopic: ${topic}\nReference: ${id}\n\n${message}`,
+      });
+      forwarded = true;
+    } catch (mailError) {
+      console.error('[LENS] Contact form email forwarding failed:', mailError);
+    }
+  }
+
+  return res.status(201).json({ ok: true, id, forwarded });
+});
+
+app.get('/api/community', async (_req, res) => {
+  const [profiles, publishedReviews, publicCollections] = await Promise.all([
+    collections.profiles.find({ isPublic: true }).sort({ createdAt: -1 }).limit(100).toArray(),
+    collections.reviews.find({ status: 'published' }).toArray(),
+    collections.collections.find({ isPublic: true }).sort({ createdAt: -1 }).limit(12).toArray(),
+  ]);
+  const staffRoles = await collections.roles.find({ role: { $in: ['administrator', 'moderator'] } }).toArray();
+  const staffIds = new Set(staffRoles.map((row) => row.userId));
+  const reviewCounts = new Map();
+  for (const review of publishedReviews) {
+    reviewCounts.set(review.authorId, (reviewCounts.get(review.authorId) || 0) + 1);
+  }
+  const contributors = profiles
+    .filter((profile) => !staffIds.has(profile._id) && profile.handle)
+    .map((profile) => ({
+      id: profile._id,
+      handle: profile.handle,
+      display_name: profile.displayName || profile.handle,
+      bio: profile.bio || '',
+      avatar_path: profile.avatarPath || null,
+      review_count: reviewCounts.get(profile._id) || 0,
+      created_at: profile.createdAt || null,
+    }))
+    .sort((a, b) => b.review_count - a.review_count);
+
+  const formattedCollections = publicCollections.map((collection) => ({
+    id: normalizeId(collection._id),
+    name: collection.name,
+    description: collection.description || '',
+    created_at: collection.createdAt || null,
+  }));
+
+  return res.json({ contributors, collections: formattedCollections });
+});
+
+function validateReviewQuality(title, body) {
+  const cleanTitle = String(title || '').trim();
+  const cleanBody = String(body || '').trim();
+  if (cleanTitle.length < 5) {
+    return 'Give your review a clear title (at least 5 characters).';
+  }
+  if (cleanBody.length < 40) {
+    return 'Share at least 40 characters about your actual experience so your review helps others.';
+  }
+  const words = cleanBody.split(/\s+/).filter((w) => /[a-zA-Z]{2,}/.test(w));
+  if (words.length < 6) {
+    return 'Please write a few complete words describing your visit.';
+  }
+  const hasLowVowelEntropy = (text) => {
+    const letters = text.toLowerCase().replace(/[^a-z]/g, '');
+    if (letters.length < 10) return false;
+    const vowels = (letters.match(/[aeiouy]/g) || []).length;
+    return vowels / letters.length < 0.16;
+  };
+  if (hasLowVowelEntropy(cleanBody) || hasLowVowelEntropy(cleanTitle) || /(.)\1{5,}/.test(cleanBody)) {
+    return 'Your review text appears unclear or repetitive. Please describe your real experience in plain language.';
+  }
+  return null;
+}
 
 async function findOrCreateGoogleAccount({ googleSub, email, name = '' }) {
   const normalizedEmail = String(email || '').trim().toLowerCase();
@@ -1969,10 +2332,14 @@ app.post('/api/rpc/:name', async (req, res) => {
   if (name === 'edit_review') {
     const review = await collections.reviews.findOne({ _id: req.body.target_review_id, authorId: req.authUser.id });
     if (!review) return res.status(403).json({ message: 'You can only edit your own review.' });
+    const title = String(req.body.review_title || '').trim();
+    const body = String(req.body.review_body || '').trim();
+    const qualityError = validateReviewQuality(title, body);
+    if (qualityError) return res.status(400).json({ message: qualityError });
     await collections.reviews.updateOne({ _id: review._id }, {
       $set: {
-        title: String(req.body.review_title || '').trim(),
-        body: String(req.body.review_body || '').trim(),
+        title,
+        body,
         overallRating: Number(req.body.experience_rating),
         visitDate: req.body.date_visited || null,
         visitPeriod: req.body.review_visit_period || null,
@@ -2163,6 +2530,7 @@ app.post('/api/rpc/:name', async (req, res) => {
         longitude: address?.longitude ?? null,
         contacts: normalized.contacts,
         opening_hours: normalized.opening_hours,
+        opening_hours_verified_at: normalized.opening_hours_verified_at,
         cover_image_url: normalized.cover_image_url,
         photos: normalized.photos,
         average_rating: normalized.averageRating,
@@ -2310,8 +2678,9 @@ app.post('/api/rpc/:name', async (req, res) => {
     const title = String(req.body.review_title || '').trim();
     const body = String(req.body.review_body || '').trim();
     const rating = Number(req.body.experience_rating);
-    if (title.length < 4 || body.length < 30 || rating < 1 || rating > 5) {
-      return res.status(400).json({ message: 'Provide valid title, experience and rating values.' });
+    const qualityError = validateReviewQuality(title, body);
+    if (qualityError || rating < 1 || rating > 5) {
+      return res.status(400).json({ message: qualityError || 'Select a valid rating from 1 to 5.' });
     }
     if (await collections.reviews.findOne({ placeId, authorId: req.authUser.id })) {
       return res.status(409).json({ message: 'You have already submitted a review for this place.' });
@@ -3599,10 +3968,137 @@ app.delete('/api/user/saved/:placeId', requireAuth, async (req, res) => {
 app.use('/api', (_req, res) => res.status(404).json({ message: 'API endpoint not found.' }));
 
 const distDir = path.resolve(__dirname, '../dist');
-app.use(express.static(distDir));
-app.use((req, res, next) => {
+const publicAssetsDir = path.resolve(__dirname, '../public/assets');
+
+app.get('/favicon.ico', (_req, res) => {
+  res.sendFile(path.join(publicAssetsDir, 'favicon.ico'));
+});
+
+app.get('/robots.txt', (_req, res) => {
+  const baseUrl = getAppUrl();
+  res.type('text/plain').send(
+    [
+      'User-agent: *',
+      'Allow: /',
+      'Disallow: /api/',
+      'Disallow: /admin',
+      'Disallow: /moderation',
+      'Disallow: /settings',
+      'Disallow: /account',
+      'Disallow: /notifications',
+      'Disallow: /contributions',
+      'Disallow: /appeals',
+      'Disallow: /saved',
+      'Disallow: /write-review',
+      'Disallow: /suggest-place',
+      'Disallow: /auth/',
+      `Sitemap: ${baseUrl}/sitemap.xml`,
+    ].join('\n'),
+  );
+});
+
+app.get('/sitemap.xml', async (_req, res) => {
+  const baseUrl = getAppUrl();
+  const staticPaths = [
+    '/',
+    '/explore',
+    '/community',
+    '/about',
+    '/help',
+    '/privacy',
+    '/terms',
+    '/guidelines',
+    '/review-policy',
+    '/moderation-policy',
+    '/listing-corrections',
+    '/appeals-policy',
+  ];
+  const places = await collections.places.find({ status: 'published' }, { projection: { slug: 1, updatedAt: 1 } }).toArray();
+  const xmlEscape = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const today = new Date().toISOString().slice(0, 10);
+  const urls = [
+    ...staticPaths.map((p) => `<url><loc>${xmlEscape(`${baseUrl}${p}`)}</loc><lastmod>${today}</lastmod><changefreq>${p === '/' || p === '/explore' ? 'daily' : 'monthly'}</changefreq></url>`),
+    ...places.filter((p) => p.slug).map((p) => {
+      const lastmod = p.updatedAt ? new Date(p.updatedAt).toISOString().slice(0, 10) : today;
+      return `<url><loc>${xmlEscape(`${baseUrl}/places/${p.slug}`)}</loc><lastmod>${lastmod}</lastmod><changefreq>weekly</changefreq></url>`;
+    }),
+  ];
+  res.type('application/xml').send(
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>`,
+  );
+});
+
+app.use('/assets', express.static(path.join(distDir, 'assets'), {
+  immutable: true,
+  maxAge: '1y',
+}));
+
+app.use(express.static(distDir, {
+  setHeaders(res, filePath) {
+    if (filePath.endsWith('index.html')) {
+      res.setHeader('Cache-Control', 'no-cache');
+    } else if (/\.(svg|png|jpe?g|webp|ico|woff2?)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+    }
+  },
+}));
+
+const knownSpaExactPaths = new Set([
+  '/',
+  '/explore',
+  '/community',
+  '/saved',
+  '/about',
+  '/help',
+  '/suggest-place',
+  '/write-review',
+  '/profile',
+  '/settings',
+  '/account',
+  '/notifications',
+  '/contributions',
+  '/moderation',
+  '/admin',
+  '/appeals',
+  '/sign-in',
+  '/sign-up',
+  '/forgot-password',
+  '/reset-password',
+  '/auth/callback',
+  '/privacy',
+  '/terms',
+  '/guidelines',
+  '/review-policy',
+  '/moderation-policy',
+  '/listing-corrections',
+  '/appeals-policy',
+]);
+
+function isKnownSpaRoute(pathname) {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  if (knownSpaExactPaths.has(normalized.toLowerCase())) return true;
+  if (/^\/places\/[^/]+(\/correct)?$/i.test(normalized)) return true;
+  if (/^\/collections\/[^/]+$/i.test(normalized)) return true;
+  if (/^\/profile\/[^/]+$/i.test(normalized)) return true;
+  return false;
+}
+
+app.use(async (req, res, next) => {
   if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) return next();
-  res.sendFile(path.join(distDir, 'index.html'));
+  const indexPath = path.join(distDir, 'index.html');
+  if (!isKnownSpaRoute(req.path)) {
+    try {
+      const html = await readFile(indexPath, 'utf8');
+      const noIndexHtml = html.replace(
+        '<meta name="robots" content="index,follow" />',
+        '<meta name="robots" content="noindex,nofollow" />',
+      );
+      return res.status(404).setHeader('Cache-Control', 'no-cache').type('html').send(noIndexHtml);
+    } catch {
+      return res.status(404).sendFile(indexPath);
+    }
+  }
+  return res.setHeader('Cache-Control', 'no-cache').sendFile(indexPath);
 });
 
 app.use((error, req, res, next) => {

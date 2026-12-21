@@ -21,9 +21,6 @@ const db = client.db(name);
 
 await ensureAccount(db, 'admin@lens.place', adminPassword || 'LensAdmin!2026', 'LENS Administrator', 'administrator');
 await ensureAccount(db, 'moderator@lens.place', moderatorPassword || 'LensModeration!2026', 'LENS Moderator', 'moderator');
-if (process.env.NODE_ENV !== 'production') {
-  await ensureAccount(db, 'member@lens.place', 'LensMember!2026', 'LENS Test Member', 'registered_user');
-}
 
 const categories = db.collection('place_categories');
 const categoryDefinitions = [
@@ -142,5 +139,4 @@ await db.collection('place_addresses').updateMany(
 console.log('LENS Mongo seed complete.');
 console.log('Administrator: admin@lens.place');
 console.log('Moderator: moderator@lens.place');
-if (process.env.NODE_ENV !== 'production') console.log('Member: member@lens.place');
 await client.close();

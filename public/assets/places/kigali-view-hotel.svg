@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" role="img" aria-label="Kigali View Hotel illustration">
+  <defs>
+    <linearGradient id="hsky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e3447"/>
+      <stop offset="60%" stop-color="#3e627c"/>
+      <stop offset="100%" stop-color="#e5b88a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="900" fill="url(#hsky)"/>
+  <circle cx="240" cy="230" r="76" fill="#f7dec0" opacity="0.65"/>
+  <path d="M0 570 Q300 470 640 535 T1200 495 V900 H0 Z" fill="#2c4a52"/>
+  <rect x="290" y="210" width="620" height="470" rx="6" fill="#f2ece2"/>
+  <rect x="260" y="190" width="680" height="28" rx="3" fill="#263d53"/>
+  <g fill="#35556e">
+    <rect x="330" y="260" width="90" height="72" rx="4"/>
+    <rect x="448" y="260" width="90" height="72" rx="4"/>
+    <rect x="566" y="260" width="90" height="72" rx="4"/>
+    <rect x="684" y="260" width="90" height="72" rx="4"/>
+    <rect x="802" y="260" width="68" height="72" rx="4"/>
+    <rect x="330" y="362" width="90" height="72" rx="4"/>
+    <rect x="448" y="362" width="90" height="72" rx="4"/>
+    <rect x="566" y="362" width="90" height="72" rx="4"/>
+    <rect x="684" y="362" width="90" height="72" rx="4"/>
+    <rect x="802" y="362" width="68" height="72" rx="4"/>
+    <rect x="330" y="464" width="90" height="72" rx="4"/>
+    <rect x="448" y="464" width="90" height="72" rx="4"/>
+    <rect x="566" y="464" width="90" height="72" rx="4"/>
+    <rect x="684" y="464" width="90" height="72" rx="4"/>
+    <rect x="802" y="464" width="68" height="72" rx="4"/>
+  </g>
+  <g fill="#f7cf92" opacity="0.88">
+    <rect x="330" y="260" width="90" height="72" rx="4"/>
+    <rect x="566" y="362" width="90" height="72" rx="4"/>
+    <rect x="684" y="464" width="90" height="72" rx="4"/>
+    <rect x="448" y="464" width="90" height="72" rx="4"/>
+  </g>
+  <rect x="490" y="576" width="220" height="104" rx="4" fill="#a66955"/>
+  <rect x="530" y="600" width="140" height="80" fill="#263d53"/>
+  <rect x="0" y="680" width="1200" height="220" fill="#1b303f"/>
+  <ellipse cx="600" cy="760" rx="280" ry="38" fill="#527b8d" opacity="0.5"/>
+</svg>

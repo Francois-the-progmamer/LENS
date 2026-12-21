@@ -213,7 +213,7 @@ function ReviewCard({ review, discussionError = '' }) {
 
   const visited = visitLabel(review);
   return <article className="public-review" id={`review-${review.id}`}>
-    <div className="review-summary"><div className="review-avatar">{review.author?.display_name?.slice(0, 1).toUpperCase() || 'L'}</div><div><h3><Link to={review.author?.handle ? `/profile/${review.author.handle}` : '/profile/community'}>{review.author?.display_name || 'Former LENS member'}</Link></h3><p>{new Date(review.published_at).toLocaleDateString(undefined, { year: 'numeric', month: 'long' })}</p></div><div className="review-score" aria-label={`${review.overall_rating} out of 5`}><Star size={15} fill="currentColor" />{review.overall_rating}</div></div>
+    <div className="review-summary"><div className="review-avatar">{review.author?.display_name?.slice(0, 1).toUpperCase() || 'L'}</div><div><h3><Link to={review.author?.handle ? `/profile/${review.author.handle}` : '/community'}>{review.author?.display_name || 'Former LENS member'}</Link></h3><p>{new Date(review.published_at).toLocaleDateString(undefined, { year: 'numeric', month: 'long' })}</p></div><div className="review-score" aria-label={`${review.overall_rating} out of 5`}><Star size={15} fill="currentColor" />{review.overall_rating}</div></div>
     <h4>{review.title}</h4>
     <p className="review-body">{review.body}</p>
     {(visited || review.edited_at) && <p className="review-transparency">{[visited, review.edited_at ? 'Edited' : ''].filter(Boolean).join(' · ')}</p>}
@@ -265,7 +265,7 @@ function ReviewCard({ review, discussionError = '' }) {
   </article>;
 }
 
-export default function ReviewFeed({ placeId }) {
+export default function ReviewFeed({ placeId, placeSlug = '' }) {
   const { configured } = useAuth();
   const location = useLocation();
   const [reviews, setReviews] = useState([]);
@@ -391,11 +391,11 @@ export default function ReviewFeed({ placeId }) {
 
   return <section className="review-feed" aria-labelledby="review-feed-heading">
     <div className="review-feed-heading"><div><p className="eyebrow">From the community</p><h2 id="review-feed-heading">Real experiences.</h2></div>{configured && <span>{totalCount} published {totalCount === 1 ? 'review' : 'reviews'}</span>}</div>
-    {configured && totalCount > 0 && <div className="review-feed-controls"><label>Sort by<select value={sort} onChange={(event) => setSort(event.target.value)}><option value="recent">Most recent</option><option value="helpful">Most helpful</option><option value="highest">Highest rated</option><option value="lowest">Lowest rated</option></select></label><label>Rating<select value={rating} onChange={(event) => setRating(event.target.value)}><option value="">All ratings</option>{[5, 4, 3, 2, 1].map((value) => <option key={value} value={value}>{value} stars</option>)}</select></label></div>}
+    {configured && totalCount > 0 && <div className="review-feed-controls"><label>Sort by<select value={sort} onChange={(event) => setSort(event.target.value)}><option value="recent">Most recent</option><option value="helpful">Most helpful</option><option value="highest">Highest rated</option><option value="lowest">Lowest rated</option></select></label><label>Rating<select value={rating} onChange={(event) => setRating(event.target.value)}><option value="">All ratings</option>{[5, 4, 3, 2, 1].map((value) => <option key={value} value={value}>{value} {value === 1 ? 'star' : 'stars'}</option>)}</select></label></div>}
     {loading && <p role="status">Loading public reviews…</p>}
     {error && <p className="inline-feedback" role="alert">{error}</p>}
     {targetReviewError && <p className="inline-feedback" role="alert">{targetReviewError}</p>}
-    {!loading && !error && reviews.length === 0 && <div className="reviews-empty"><div className="reviews-icon"><MessageCircle size={20} /></div><div><h3>{configured ? 'The community’s view is still to come.' : 'Reviews are not connected in this preview.'}</h3><p>{configured ? 'There are no published member reviews for this place yet. Pending submissions remain private until reviewed by LENS moderators.' : 'Enable the LENS backend to accept and display community reviews.'}</p>{configured && <Link className="text-link" to={`/write-review?place=${encodeURIComponent(placeId)}`}>Share an experience <ArrowRight size={15} /></Link>}</div></div>}
+    {!loading && !error && reviews.length === 0 && <div className="reviews-empty"><div className="reviews-icon"><MessageCircle size={20} /></div><div><h3>{configured ? 'The community’s view is still to come.' : 'Reviews are not connected in this preview.'}</h3><p>{configured ? 'There are no published member reviews for this place yet. Pending submissions remain private until reviewed by LENS moderators.' : 'Enable the LENS backend to accept and display community reviews.'}</p>{configured && <Link className="text-link" to={`/write-review?place=${encodeURIComponent(placeSlug || placeId)}`}>Share an experience <ArrowRight size={15} /></Link>}</div></div>}
     {reviews.map((review) => <ReviewCard key={review.id} review={review} discussionError={discussionError} />)}
     {!loading && reviews.length < totalCount && <button className="button button-light review-load-more" type="button" onClick={loadMore} disabled={loadingMore}>{loadingMore ? 'Loading…' : 'Load more reviews'} <ArrowRight size={14} /></button>}
   </section>;

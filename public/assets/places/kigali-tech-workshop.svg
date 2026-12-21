@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" role="img" aria-label="Kigali Tech Workshop studio illustration">
+  <rect width="1200" height="900" fill="#f3ede2"/>
+  <rect x="0" y="0" width="1200" height="580" fill="#263d53"/>
+  <rect x="90" y="80" width="1020" height="440" fill="#dce7ee"/>
+  <g stroke="#263d53" stroke-width="14">
+    <line x1="430" y1="80" x2="430" y2="520"/>
+    <line x1="770" y1="80" x2="770" y2="520"/>
+    <line x1="90" y1="300" x2="1110" y2="300"/>
+  </g>
+  <path d="M90 420 Q360 350 640 400 T1110 360 V520 H90 Z" fill="#89a89d" opacity="0.65"/>
+  <rect x="140" y="600" width="920" height="28" rx="4" fill="#a66955"/>
+  <rect x="190" y="628" width="24" height="200" fill="#263d53"/>
+  <rect x="986" y="628" width="24" height="200" fill="#263d53"/>
+  <rect x="260" y="485" width="180" height="115" rx="6" fill="#1e3142"/>
+  <rect x="276" y="500" width="148" height="84" rx="2" fill="#e7c39e"/>
+  <rect x="510" y="510" width="180" height="90" rx="6" fill="#1e3142"/>
+  <rect x="524" y="522" width="152" height="66" rx="2" fill="#9bc2b8"/>
+  <rect x="760" y="545" width="140" height="55" rx="4" fill="#f7f4ee"/>
+  <rect x="774" y="520" width="38" height="25" rx="3" fill="#a66955"/>
+  <circle cx="940" cy="566" r="24" fill="#4f7368"/>
+  <rect x="0" y="790" width="1200" height="110" fill="#dcd3c3"/>
+</svg>

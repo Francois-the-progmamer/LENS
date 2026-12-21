@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" role="img" aria-label="Kigali Family Clinic pavilion illustration">
+  <defs>
+    <linearGradient id="csky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e3eeeb"/>
+      <stop offset="100%" stop-color="#b9d1cb"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="900" fill="url(#csky)"/>
+  <circle cx="960" cy="180" r="95" fill="#fff8ea" opacity="0.8"/>
+  <path d="M0 600 Q340 520 710 580 T1200 540 V900 H0 Z" fill="#89aba1"/>
+  <rect x="190" y="340" width="820" height="340" rx="8" fill="#fbf9f5"/>
+  <rect x="160" y="310" width="880" height="40" rx="6" fill="#2c534c"/>
+  <rect x="520" y="210" width="160" height="100" rx="6" fill="#fbf9f5"/>
+  <rect x="582" y="230" width="36" height="60" rx="4" fill="#548678"/>
+  <rect x="570" y="242" width="60" height="36" rx="4" fill="#548678"/>
+  <g fill="#cfe2dc">
+    <rect x="240" y="390" width="140" height="130" rx="4"/>
+    <rect x="412" y="390" width="140" height="130" rx="4"/>
+    <rect x="648" y="390" width="140" height="130" rx="4"/>
+    <rect x="820" y="390" width="140" height="130" rx="4"/>
+  </g>
+  <rect x="545" y="510" width="110" height="170" rx="6" fill="#2c534c"/>
+  <circle cx="130" cy="600" r="78" fill="#466e63"/>
+  <circle cx="1070" cy="590" r="92" fill="#466e63"/>
+  <rect x="0" y="680" width="1200" height="220" fill="#3a5e54"/>
+  <path d="M510 680 L430 900 H770 L690 680 Z" fill="#e9e4da"/>
+</svg>

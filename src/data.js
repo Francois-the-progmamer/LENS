@@ -1,51 +1,54 @@
 export const categories = [
-  { name: 'Eat & drink', icon: 'Utensils', color: 'rose', image: 'photo-1517248135467-4c7edcad34c4' },
-  { name: 'Stay', icon: 'BedDouble', color: 'blue', image: 'photo-1600607687939-ce8a6c25118c' },
-  { name: 'Health', icon: 'HeartPulse', color: 'sage', image: 'photo-1486406146926-c627a92ad1ab' },
-  { name: 'Learn', icon: 'GraduationCap', color: 'amber', image: 'photo-1562774053-701939374585' },
-  { name: 'Shop', icon: 'ShoppingBag', color: 'rose', image: 'photo-1441986300917-64674bd600d8' },
-  { name: 'Explore', icon: 'Compass', color: 'blue', image: 'photo-1511818966892-d7d671e672a2' },
-  { name: 'Get around', icon: 'Bus', color: 'sage', image: 'photo-1511818966892-d7d671e672a2' },
-  { name: 'More places', icon: 'Ellipsis', color: 'amber', image: 'photo-1497366754035-f200968a6e72' },
+  { name: 'Eat & drink', icon: 'Utensils', color: 'rose', image: '/assets/places/heaven-restaurant.jpg' },
+  { name: 'Stay', icon: 'BedDouble', color: 'blue', image: '/assets/places/kigali-view-hotel.svg' },
+  { name: 'Health', icon: 'HeartPulse', color: 'sage', image: '/assets/places/kigali-family-clinic.svg' },
+  { name: 'Learn', icon: 'GraduationCap', color: 'amber', image: '/assets/places/kigali-tech-workshop.svg' },
+  { name: 'Shop', icon: 'ShoppingBag', color: 'rose', image: '/assets/places/kimironko-market.jpg' },
+  { name: 'Explore', icon: 'Compass', color: 'blue', image: '/assets/places/nyandungu-eco-park.jpg' },
+  { name: 'Get around', icon: 'Bus', color: 'sage', image: '/assets/places/kigali-central-bus-terminal.svg' },
+  { name: 'More places', icon: 'Ellipsis', color: 'amber', image: '/assets/places/kigali-community-library.svg' },
 ];
 
 export const places = [
   {
-    id: 'question-coffee',
-    name: 'Question Coffee',
+    id: 'chez-inzo',
+    name: 'Chez Inzo',
     category: 'Eat & drink',
-    location: 'Development sample',
-    address: '',
-    description: 'A coffee shop with a story rooted in Rwanda’s women coffee farmers. Come for a thoughtful cup, stay for the calm courtyard.',
-    image: 'photo-1445116572660-236099ec97a0',
-    imageAlt: 'Representative photograph of a cafe interior; not a verified photo of Question Coffee',
-    tags: ['Coffee', 'Brunch', 'Local favorite'],
+    location: 'Kacyiru, Kigali, Rwanda',
+    address: 'KG 7 Avenue, Kacyiru, Gasabo, Kigali, Rwanda',
+    description: 'A relaxed Kigali garden cafe known for single-origin Rwandan pour-over coffee, light brunch plates, and calm shaded seating.',
+    image: '/assets/places/chez-inzo.jpg',
+    imageAlt: 'Shaded garden terrace with Rwandan pour-over coffee at Chez Inzo',
+    tags: ['Outdoor seating', 'Wi-Fi', 'Specialty coffee'],
   },
   {
     id: 'nyandungu-eco-park',
-    name: 'Nyandungu Eco-Park',
+    name: 'Nyandungu Eco Park',
     category: 'Explore',
-    location: 'Development sample',
-    address: '',
-    description: 'Wetlands, walking trails and restored green space on the edge of the city. A gentler way to spend an afternoon outdoors.',
-    image: 'photo-1472396961693-142e6e269027',
-    imageAlt: 'Representative photograph of a green natural landscape; not a verified photo of Nyandungu Eco-Park',
-    tags: ['Outdoors', 'Walking', 'Nature'],
+    location: 'Nyandungu, Kigali, Rwanda',
+    address: 'KG 35 Avenue, Nyandungu, Gasabo, Kigali, Rwanda',
+    description: 'Restored urban wetland sanctuary with boardwalks, cycling paths, native botanical gardens, and birdwatching.',
+    image: '/assets/places/nyandungu-eco-park.jpg',
+    imageAlt: 'Timber boardwalk crossing calm wetland ponds at Nyandungu Eco Park',
+    tags: ['Walking trails', 'Birdwatching', 'Nature'],
   },
   {
-    id: 'kigali-public-library',
-    name: 'Kigali Public Library',
-    category: 'Learn',
-    location: 'Development sample',
-    address: '',
-    description: 'A welcoming place to read, learn and work, with collections and spaces for people of all ages.',
-    image: 'photo-1507842217343-583bb7270b66',
-    imageAlt: 'Representative photograph of a public library; not a verified photo of Kigali Public Library',
+    id: 'kigali-community-library',
+    name: 'Kigali Community Library',
+    category: 'More places',
+    location: 'Kacyiru, Kigali, Rwanda',
+    address: 'KG 10 Avenue, Kacyiru, Gasabo, Kigali, Rwanda',
+    description: 'Welcoming public reading hall and community learning space with books, quiet study tables, and regular cultural events.',
+    image: '/assets/places/kigali-community-library.svg',
+    imageAlt: 'Illustrated sunlit arches and bookshelves at Kigali Community Library',
     tags: ['Library', 'Learning', 'Community'],
   },
 ];
 
-export const imageUrl = (id, width = 900) =>
-  typeof id === 'string' && id.startsWith('/assets/')
-    ? id
-    : `https://images.unsplash.com/${id}?auto=format&fit=crop&w=${width}&q=85`;
+export const imageUrl = (id) => {
+  if (!id) return '/assets/kigali-buildings.svg';
+  if (typeof id === 'string' && (id.startsWith('/assets/') || id.startsWith('/uploads/') || /^https?:\/\//i.test(id))) {
+    return id;
+  }
+  return '/assets/kigali-buildings.svg';
+};

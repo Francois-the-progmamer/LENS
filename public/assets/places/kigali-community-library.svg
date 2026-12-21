@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" role="img" aria-label="Kigali Community Library illustration">
+  <rect width="1200" height="900" fill="#f4efe5"/>
+  <rect x="0" y="670" width="1200" height="230" fill="#d9cebc"/>
+  <rect x="150" y="130" width="900" height="540" fill="#263d53"/>
+  <g fill="#f8f4ec">
+    <path d="M210 670 V340 A110 110 0 0 1 430 340 V670 Z"/>
+    <path d="M490 670 V340 A110 110 0 0 1 710 340 V670 Z"/>
+    <path d="M770 670 V340 A110 110 0 0 1 990 340 V670 Z"/>
+  </g>
+  <g fill="#a66955" opacity="0.88">
+    <rect x="242" y="420" width="26" height="140" rx="2"/>
+    <rect x="276" y="445" width="24" height="115" rx="2" fill="#4f7468"/>
+    <rect x="308" y="410" width="30" height="150" rx="2" fill="#d8a26a"/>
+    <rect x="346" y="438" width="24" height="122" rx="2" fill="#35556e"/>
+    <rect x="522" y="430" width="28" height="130" rx="2" fill="#35556e"/>
+    <rect x="558" y="405" width="26" height="155" rx="2"/>
+    <rect x="592" y="442" width="28" height="118" rx="2" fill="#d8a26a"/>
+    <rect x="628" y="418" width="26" height="142" rx="2" fill="#4f7468"/>
+    <rect x="804" y="424" width="28" height="136" rx="2" fill="#d8a26a"/>
+    <rect x="840" y="408" width="26" height="152" rx="2" fill="#35556e"/>
+    <rect x="874" y="438" width="28" height="122" rx="2"/>
+    <rect x="910" y="418" width="26" height="142" rx="2" fill="#4f7468"/>
+  </g>
+  <g fill="#263d53">
+    <rect x="210" y="560" width="220" height="16"/>
+    <rect x="490" y="560" width="220" height="16"/>
+    <rect x="770" y="560" width="220" height="16"/>
+  </g>
+  <circle cx="600" cy="215" r="46" fill="#e7c39e"/>
+</svg>

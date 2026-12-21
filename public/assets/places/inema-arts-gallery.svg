@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" role="img" aria-label="Inema Arts Gallery illustration">
+  <rect width="1200" height="900" fill="#f6f1e9"/>
+  <rect x="0" y="640" width="1200" height="260" fill="#ded3c3"/>
+  <rect x="130" y="130" width="290" height="390" fill="#263d53"/>
+  <circle cx="275" cy="270" r="78" fill="#e7a96d"/>
+  <path d="M165 480 L275 330 L385 480 Z" fill="#a66955"/>
+  <rect x="465" y="100" width="310" height="420" fill="#f9f7f2" stroke="#263d53" stroke-width="10"/>
+  <path d="M510 470 Q570 210 660 280 T735 160" fill="none" stroke="#a66955" stroke-width="34" stroke-linecap="round"/>
+  <circle cx="565" cy="220" r="34" fill="#4a7066"/>
+  <rect x="820" y="150" width="250" height="370" fill="#c97b5d"/>
+  <circle cx="945" cy="295" r="74" fill="#f7e4c5"/>
+  <rect x="885" y="385" width="120" height="95" fill="#263d53"/>
+  <ellipse cx="600" cy="700" rx="170" ry="22" fill="#b9aa96" opacity="0.5"/>
+  <rect x="520" y="610" width="160" height="90" rx="4" fill="#263d53"/>
+  <rect x="530" y="592" width="140" height="20" rx="2" fill="#a66955"/>
+</svg>

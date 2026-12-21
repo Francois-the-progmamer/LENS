@@ -5,6 +5,16 @@ import { supabase } from '../lib/supabase';
 const PlaceDataContext = createContext(null);
 const categoryByName = new Map(previewCategories.map((category) => [category.name, category]));
 
+function dedupeParts(parts) {
+  const seen = new Set();
+  return parts.filter(Boolean).filter((part) => {
+    const key = String(part).trim().toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function toPlace(row) {
   const category = Array.isArray(row.category) ? row.category[0] : row.category;
   const subcategory = Array.isArray(row.subcategory) ? row.subcategory[0] : row.subcategory;
@@ -15,19 +25,41 @@ function toPlace(row) {
   const website = contacts.find((contact) => contact.kind === 'website')?.value || row.website_url || '';
   const localCategory = categoryByName.get(category?.name);
   const photoUrl = placePhoto?.source_url
+    || (placePhoto?.object_path?.startsWith('/') ? placePhoto.object_path : '')
     || (placePhoto?.object_path ? supabase.storage.from('place-media').getPublicUrl(placePhoto.object_path).data.publicUrl : '');
   const coverImageUrl = row.cover_image_url || photoUrl;
   const addressParts = address
-    ? [address.address_line1, address.address_line2, address.neighbourhood, address.locality, address.district, address.region, address.country_name || address.country_code].filter(Boolean)
+    ? dedupeParts([
+      address.address_line1 || address.addressLine1,
+      address.address_line2 || address.addressLine2,
+      address.neighbourhood,
+      address.locality,
+      address.district,
+      address.region,
+      address.country_name || address.countryName || address.country_code || address.countryCode,
+    ])
     : [];
-  const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  const hours = row.opening_hours_verified_at
-    ? (row.opening_hours || []).map((item) => {
-      const day = weekdays[item.weekday];
-      if (item.is_closed) return `${day}: closed`;
-      if (item.all_day) return `${day}: open 24 hours`;
-      return `${day}: ${item.opens_at?.slice(0, 5) || ''}–${item.closes_at?.slice(0, 5) || ''}${item.closes_next_day ? ' (next day)' : ''}`;
-    }).join('; ')
+  const locationParts = address
+    ? dedupeParts([
+      address.neighbourhood,
+      address.locality,
+      address.region,
+      address.country_name || address.countryName || address.country_code || address.countryCode,
+    ])
+    : [];
+  const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const allDayEveryday = Array.isArray(row.opening_hours)
+    && row.opening_hours.length === 7
+    && row.opening_hours.every((item) => item.all_day && !item.is_closed);
+  const hours = row.opening_hours_verified_at && Array.isArray(row.opening_hours) && row.opening_hours.length
+    ? (allDayEveryday
+      ? 'Open 24 hours daily'
+      : row.opening_hours.map((item) => {
+        const day = weekdays[item.weekday] || '';
+        if (item.is_closed) return `${day}: Closed`;
+        if (item.all_day) return `${day}: 24h`;
+        return `${day}: ${item.opens_at?.slice(0, 5) || ''}–${item.closes_at?.slice(0, 5) || ''}${item.closes_next_day ? ' (+1)' : ''}`;
+      }).join(' · '))
     : '';
   return {
     id: row.id,
@@ -36,12 +68,12 @@ function toPlace(row) {
     categoryId: row.category_id,
     category: category?.name || 'Other places',
     subcategory: subcategory?.name || '',
-    location: address ? [address.neighbourhood, address.locality, address.region, address.country_name || address.country_code].filter(Boolean).join(', ') : '',
+    location: locationParts.join(', '),
     address: addressParts.join(', '),
     description: row.description || '',
     image: localCategory?.image || previewCategories[7].image,
     coverImageUrl,
-    imageAlt: placePhoto?.alt_text || (coverImageUrl ? row.name : `Representative photograph for ${category?.name || 'this place category'}; not verified at this location.`),
+    imageAlt: placePhoto?.alt_text || row.name,
     imageIsRepresentative: !coverImageUrl,
     tags: row.features || [],
     hours,
@@ -49,8 +81,8 @@ function toPlace(row) {
     website,
     latitude: address?.latitude ?? null,
     longitude: address?.longitude ?? null,
-    averageRating: null,
-    reviewCount: 0,
+    averageRating: row.averageRating ?? null,
+    reviewCount: Number(row.reviewCount || 0),
     ratingDistribution: {},
     priceLevel: row.price_level ?? null,
     features: row.features || [],

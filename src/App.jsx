@@ -82,7 +82,7 @@ function Footer() {
         </div>
         <div className="footer-links">
           <div><h3>Discover</h3><Link to="/explore">Explore places</Link><Link to="/explore?category=Eat%20%26%20drink">Eat & drink</Link><Link to="/saved">Saved places</Link></div>
-          <div><h3>About</h3><Link to="/about">Our mission</Link><Link to="/help">Help & contact</Link><Link to="/profile/community">Community</Link></div>
+          <div><h3>About</h3><Link to="/about">Our mission</Link><Link to="/help">Help & contact</Link><Link to="/community">Community</Link></div>
           <div><h3>Our principles</h3><Link to="/guidelines">Community guidelines</Link><Link to="/review-policy">Review policy</Link><Link to="/moderation-policy">Moderation policy</Link><Link to="/listing-corrections">Listing corrections</Link><Link to="/appeals-policy">Appeals process</Link><Link to="/privacy">Privacy</Link><Link to="/terms">Terms</Link></div>
         </div>
       </div>
@@ -200,7 +200,7 @@ function Home() {
       <PersonalDiscovery />
       <CommunityCollections />
       <HowItWorks />
-      <section className="home-cta"><div className="cta-mark"><img src="/assets/lens-symbol.svg" alt="" /></div><div><p className="eyebrow">Your experience matters</p><h2>Been somewhere<br />worth sharing?</h2></div><Link className="button button-dark" to="/write-review">Write a review <ArrowUpRight size={16} /></Link></section>
+      <section className="home-cta"><div className="cta-mark"><img src="/assets/lens-symbol.svg" alt="" aria-hidden="true" /></div><div><p className="eyebrow">Your experience matters</p><h2>Been somewhere<br />worth sharing?</h2></div><Link className="button button-dark" to="/write-review">Write a review <ArrowUpRight size={16} /></Link></section>
     </Layout>
   );
 }
@@ -568,7 +568,11 @@ function PlaceDetails() {
     return () => { active = false; };
   }, [place?.id]);
   const saved = place ? savedIds.has(place.id) : false;
-  const directionsQuery = place?.address || (place?.latitude != null && place?.longitude != null ? `${place.latitude},${place.longitude}` : '');
+  const directionsQuery = place
+    ? (place.latitude != null && place.longitude != null && place.name
+      ? `${place.name}, ${place.address || `${place.latitude},${place.longitude}`}`
+      : (place.name && place.address ? `${place.name}, ${place.address}` : (place.address || (place.latitude != null && place.longitude != null ? `${place.latitude},${place.longitude}` : ''))))
+    : '';
   const photo = place ? placeImage(place, 1600) : '';
   useEffect(() => setPhotoUnavailable(false), [photo]);
   const showPhoto = Boolean(photo) && !photoUnavailable;
@@ -607,9 +611,9 @@ function PlaceDetails() {
     {ratingError && <p className="form-error" role="alert">{ratingError}</p>}
     <div className="detail-image">{showPhoto ? <img src={photo} alt={place.imageAlt} onError={() => setPhotoUnavailable(true)} /> : <div className="place-photo-placeholder" role="img" aria-label={`${place.name}: place photo unavailable`}><MapPin size={28} /><span>Photo not available</span></div>}{(isPreview || place.imageIsRepresentative) && showPhoto && <span className="image-caption">Representative photograph · Not verified at this location</span>}</div>
     <div className="detail-columns"><section className="detail-about"><p className="eyebrow">A closer look</p><h2>A place with<br /><em>its own story.</em></h2><p className="detail-description">{place.description}</p><div className="tag-row">{place.tags.map((tag) => <span key={tag}>{tag}</span>)}</div>
-      {ratingSummary?.review_count > 0 && <section className="rating-breakdown" aria-label="Public review rating distribution"><h3>Community rating breakdown</h3>{[5, 4, 3, 2, 1].map((rating) => { const count = Number(ratingSummary[`rating_${rating}_count`] || 0); const total = Number(ratingSummary.review_count); return <div className="rating-breakdown-row" key={rating}><span>{rating} stars</span><div role="progressbar" aria-label={`${rating} star reviews`} aria-valuemin="0" aria-valuemax={total} aria-valuenow={count}><i style={{ width: `${total ? count / total * 100 : 0}%` }} /></div><b>{count}</b></div>; })}<p>Based on published community reviews only. Ratings describe contributing members’ experiences; they do not represent a guarantee.</p>{criterionSummaries.length > 0 && <div className="criterion-averages"><h4>Experience criteria</h4>{criterionSummaries.map((criterion) => <div className="criterion-average" key={criterion.criterion_id}><span>{criterion.label}</span><b>★ {Number(criterion.average_rating).toFixed(1)}</b><small>{criterion.review_count} {criterion.review_count === 1 ? 'review' : 'reviews'}</small></div>)}</div>}</section>}
-      <ReviewFeed placeId={place.id} />
-    </section><aside className="detail-info"><p className="eyebrow">Plan your visit</p><div className="info-row"><Clock3 size={17} /><div><b>Hours</b><span>{place.hours || 'Hours not provided'}</span></div></div><div className="info-row"><MapPin size={17} /><div><b>Address</b><span>{place.address || 'Address not provided'}</span></div></div>{place.phone && <div className="info-row"><Phone size={17} /><div><b>Phone</b><a href={`tel:${place.phone.replace(/\s/g, '')}`}>{place.phone}</a></div></div>}{place.website && <div className="info-row"><Globe2 size={17} /><div><b>Website</b><a href={place.website} target="_blank" rel="noreferrer">Visit website <ArrowUpRight size={13} /></a></div></div>}{!isPreview && <div className="info-row"><ShieldCheck size={17} /><div><b>Listing information</b><span>{place.verificationStatus === 'verified' ? 'Verified' : place.verificationStatus === 'disputed' ? 'Under review' : 'Not independently verified'}</span></div></div>}{place.dataSourceUrl && <div className="info-row"><Globe2 size={17} /><div><b>Data source</b><a href={place.dataSourceUrl} target="_blank" rel="noreferrer">View source <ArrowUpRight size={13} /></a></div></div>}{directionsQuery ? <a className="map-placeholder" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(directionsQuery)}`} target="_blank" rel="noreferrer">    <MapIcon size={19} /><span>Open directions</span><ArrowUpRight size={15} />    </a> : <div className="map-placeholder"><MapIcon size={19} /><span>Location is not provided</span></div>}{!isPreview && <Link className="correction-link" to={`/places/${place.slug || place.id}/correct`}>Suggest a factual correction <ArrowRight size={14} /></Link>}{isPreview && <p className="detail-disclaimer">Details are development samples. Please confirm directly with the place before visiting.</p>}</aside></div>
+      {ratingSummary?.review_count > 0 && <section className="rating-breakdown" aria-label="Public review rating distribution"><h3>Community rating breakdown</h3>{[5, 4, 3, 2, 1].map((rating) => { const count = Number(ratingSummary[`rating_${rating}_count`] || 0); const total = Number(ratingSummary.review_count); return <div className="rating-breakdown-row" key={rating}><span>{rating} {rating === 1 ? 'star' : 'stars'}</span><div role="progressbar" aria-label={`${rating} ${rating === 1 ? 'star' : 'stars'} reviews`} aria-valuemin="0" aria-valuemax={total} aria-valuenow={count}><i style={{ width: `${total ? count / total * 100 : 0}%` }} /></div><b>{count}</b></div>; })}<p>Based on published community reviews only. Ratings describe contributing members’ experiences; they do not represent a guarantee.</p>{criterionSummaries.length > 0 && <div className="criterion-averages"><h4>Experience criteria</h4>{criterionSummaries.map((criterion) => <div className="criterion-average" key={criterion.criterion_id}><span>{criterion.label}</span><b>★ {Number(criterion.average_rating).toFixed(1)}</b><small>{criterion.review_count} {criterion.review_count === 1 ? 'review' : 'reviews'}</small></div>)}</div>}</section>}
+      <ReviewFeed placeId={place.id} placeSlug={place.slug} />
+    </section><aside className="detail-info"><p className="eyebrow">Plan your visit</p><div className="info-row"><Clock3 size={17} /><div><b>Hours</b><span>{place.hours || 'Hours not provided'}</span></div></div><div className="info-row"><MapPin size={17} /><div><b>Address</b><span>{place.address || 'Address not provided'}</span></div></div>{place.phone && <div className="info-row"><Phone size={17} /><div><b>Phone</b><a href={`tel:${place.phone.replace(/\s/g, '')}`}>{place.phone}</a></div></div>}{place.website && <div className="info-row"><Globe2 size={17} /><div><b>Website</b><a href={place.website} target="_blank" rel="noreferrer">Visit website <ArrowUpRight size={13} /></a></div></div>}{!isPreview && <div className="info-row"><ShieldCheck size={17} /><div><b>Listing information</b><span>{place.verificationStatus === 'verified' ? 'Verified' : place.verificationStatus === 'community_listed' ? 'Community listed' : place.verificationStatus === 'disputed' ? 'Under review' : 'Not independently verified'}</span></div></div>}{place.dataSourceUrl && <div className="info-row"><Globe2 size={17} /><div><b>Data source</b><a href={place.dataSourceUrl} target="_blank" rel="noreferrer">View source <ArrowUpRight size={13} /></a></div></div>}{directionsQuery ? <a className="map-placeholder" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(directionsQuery)}`} target="_blank" rel="noreferrer">    <MapIcon size={19} /><span>Open directions</span><ArrowUpRight size={15} />    </a> : <div className="map-placeholder"><MapIcon size={19} /><span>Location is not provided</span></div>}{!isPreview && <Link className="correction-link" to={`/places/${place.slug || place.id}/correct`}>Suggest a factual correction <ArrowRight size={14} /></Link>}{isPreview && <p className="detail-disclaimer">Details are development samples. Please confirm directly with the place before visiting.</p>}</aside></div>
     {relatedPlaces.length > 0 && <section className="related-places" aria-labelledby="related-places-heading"><div className="section-heading"><div><p className="eyebrow">Keep exploring</p><h2 id="related-places-heading">{relatedPlaces.some((item) => item.category === place.category) ? 'Similar places to explore.' : 'More places to discover.'}</h2></div><Link className="text-link" to="/explore">Explore all places <ArrowRight size={15} /></Link></div><div className="results-grid">{relatedPlaces.map((relatedPlace) => <PlaceCard key={relatedPlace.id} place={relatedPlace} />)}</div></section>}
   </div></Layout>;
 }
@@ -671,17 +675,138 @@ function About() {
   </div></Layout>;
 }
 
+function Community() {
+  const [data, setData] = useState({ contributors: [], collections: [] });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/community')
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Community directory could not be loaded.');
+        return res.json();
+      })
+      .then((payload) => {
+        if (active) {
+          setData({
+            contributors: Array.isArray(payload?.contributors) ? payload.contributors : [],
+            collections: Array.isArray(payload?.collections) ? payload.collections : [],
+          });
+          setError('');
+        }
+      })
+      .catch((loadError) => {
+        if (active) setError(loadError.message || 'Community directory could not be loaded.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  return <Layout><div className="page-shell collection-page">
+    <div className="page-intro">
+      <p className="eyebrow"><span className="eyebrow-line" /> The people behind the perspective</p>
+      <h1>LENS <em>community.</em></h1>
+      <p>Meet the contributors sharing honest reviews and curated lists across Kigali and beyond.</p>
+    </div>
+    {loading && <p role="status">Loading community members…</p>}
+    {error && <p className="form-error" role="alert">{error}</p>}
+    {!loading && !error && data.contributors.length > 0 && <section className="community-section">
+      <h2>Public contributors</h2>
+      <div className="community-grid">
+        {data.contributors.map((member) => <Link className="community-card" key={member.id} to={`/profile/${member.handle}`}>
+          <div className="review-avatar">{member.display_name.slice(0, 1).toUpperCase()}</div>
+          <div>
+            <h3>{member.display_name}</h3>
+            <p className="community-handle">@{member.handle}</p>
+            {member.bio && <p className="community-bio">{member.bio}</p>}
+            <span className="community-meta">{member.review_count} published {member.review_count === 1 ? 'review' : 'reviews'}</span>
+          </div>
+        </Link>)}
+      </div>
+    </section>}
+    {!loading && !error && data.collections.length > 0 && <section className="community-section">
+      <h2>Public collections</h2>
+      <div className="community-collection-grid">
+        {data.collections.map((collection) => <Link key={collection.id} to={`/collections/${collection.id}`}>
+          <Bookmark size={18} />
+          <h3>{collection.name}</h3>
+          <p>{collection.description || 'A curated list shared by a LENS member.'}</p>
+          <span>Open collection <ArrowRight size={14} /></span>
+        </Link>)}
+      </div>
+    </section>}
+    {!loading && !error && data.contributors.length === 0 && data.collections.length === 0 && <div className="empty-state">
+      <div className="empty-icon"><Sparkles size={22} /></div>
+      <h2>Our community is just getting started.</h2>
+      <p>Be one of the first contributors to review a Kigali cafe, clinic, market, or landmark and help others visit with confidence.</p>
+      <Link className="button button-dark" to="/write-review">Write the first review <ArrowRight size={16} /></Link>
+    </div>}
+  </div></Layout>;
+}
+
 function Help() {
   const { configured } = useAuth();
   const { isPreview } = usePlaceData();
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [topic, setTopic] = useState('general');
+  const [message, setMessage] = useState('');
+  const [company, setCompany] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [submitResult, setSubmitResult] = useState(null);
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    setSubmitError('');
+    setSubmitResult(null);
+    setSubmitting(true);
+    try {
+      const response = await fetch('/api/contact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, topic, message, company }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.message || 'Your message could not be sent.');
+      setSubmitResult(payload);
+      setName('');
+      setEmail('');
+      setTopic('general');
+      setMessage('');
+      setCompany('');
+    } catch (err) {
+      setSubmitError(err.message || 'Your message could not be sent. Please email hello@lens.place directly.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return <Layout><div className="page-shell help-page"><div className="page-intro"><p className="eyebrow"><span className="eyebrow-line" /> Here to help</p><h1>A real person,<br /><em>when you need one.</em></h1><p>Questions, feedback, or something not quite right? We’d like to hear about it.</p></div><div className="help-layout"><div className="help-side"><div className="help-contact"><Mail size={20} /><div><h3>Email the team</h3><p>For general questions, partnerships or feedback.</p><a href="mailto:hello@lens.place">hello@lens.place <ArrowUpRight size={14} /></a></div></div><div className="help-contact"><ShieldCheck size={20} /><div><h3>Report a concern</h3><p>Tell us about a review or listing that needs a closer look.</p><a href="mailto:safety@lens.place">safety@lens.place <ArrowUpRight size={14} /></a></div></div><div className="help-faq"><h3>A few quick answers</h3><details><summary>Are the places and reviews here live?</summary><p>{isPreview ? 'Place listings shown here are clearly identified development samples; no member reviews are presented as live data.' : 'Published place listings come from the connected LENS database. Only approved reviews are publicly shown.'}</p></details><details><summary>How can I add a place?</summary><p>Choose “Add a place” in the navigation. You can submit the listing alone or include a first-hand review in the same form. Both the listing and review are moderated before publication.</p></details><details><summary>How do I report a review?</summary><p>{configured ? 'Use the Report control on a published review to send it to the LENS moderation queue.' : 'Email safety@lens.place with the place, review details and your concern.'}</p></details></div></div>
-    <div className="contact-form contact-offline"><p className="eyebrow">Contact the team</p><h2>We’re here to listen.</h2><p>The in-app message form is not connected yet. Email LENS directly and your mail app will open with a new message.</p><a className="button button-dark" href="mailto:hello@lens.place">Email LENS <Send size={15} /></a></div>
+    <form className="contact-form" onSubmit={handleSubmit}>
+      <p className="eyebrow">Contact the team</p>
+      <h2>We’re here to listen.</h2>
+      {submitResult && <div className="auth-feedback" role="status"><Check size={17} /><span>Thank you — your message has been received (ref: {submitResult.id?.slice(0, 8)}). We’ll respond as soon as possible.</span></div>}
+      {submitError && <p className="form-error" role="alert">{submitError}</p>}
+      <div className="contact-honeypot" aria-hidden="true">
+        <label htmlFor="contact-company">Company</label>
+        <input id="contact-company" name="company" tabIndex="-1" autoComplete="off" value={company} onChange={(e) => setCompany(e.target.value)} />
+      </div>
+      <label className="form-section"><span className="field-label">Your name</span><input required maxLength="120" value={name} onChange={(e) => setName(e.target.value)} placeholder="Your full name" /></label>
+      <label className="form-section"><span className="field-label">Email address</span><input type="email" required maxLength="254" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" /></label>
+      <label className="form-section"><span className="field-label">Topic</span><select value={topic} onChange={(e) => setTopic(e.target.value)}><option value="general">General question or feedback</option><option value="safety">Safety & moderation concern</option><option value="listing">Listing correction or ownership</option><option value="partnership">Partnership or press</option></select></label>
+      <label className="form-section"><span className="field-label">Message</span><textarea required minLength="15" maxLength="4000" rows="5" value={message} onChange={(e) => setMessage(e.target.value)} placeholder="Tell us how we can help…" /></label>
+      <button className="button button-dark" type="submit" disabled={submitting}>{submitting ? 'Sending…' : 'Send message'} <Send size={15} /></button>
+    </form>
     </div></div></Layout>;
 }
 
 const policies = {
-  privacy: { label: 'Privacy', title: <>Your privacy<br /><em>is personal.</em></>, intro: 'This draft summarizes how the configured LENS application is intended to handle information. It is not a complete legal privacy notice; the operator, jurisdiction-specific rights and retention schedule must be finalized before public launch.', sections: [['Account and contribution data', 'Supabase Auth handles email, password hashing, verification and sessions. LENS stores profile information, saved places, settings, review submissions, moderation reports and related activity in its database. Passwords are not stored in LENS tables.'], ['Public and private information', 'Published reviews and profiles marked public can be viewed by visitors. Pending or rejected reviews, notification preferences, saved places, reports and account security data are restricted by database access policies.'], ['Files, location and service providers', 'Review photos are stored in the configured Supabase project and are subject to review visibility. Place imagery, typefaces and map tiles may be requested from third-party providers. If you grant browser location access, your coordinates are sent to the configured LENS search service for nearby results; location access is optional and can be denied.'], ['Account controls and open items', 'Account holders can edit profile settings, request account deletion and control supported notifications. Account deletion detaches the contributor from published reviews while removing account data and uploaded media. The final privacy notice must identify the data controller, legal bases, retention periods, user rights, subprocessors and contact details.']] },
-  terms: { label: 'Terms', title: <>A few ground<br /><em>rules.</em></>, intro: 'These draft terms describe intended use of LENS. They are not final legal terms for a public service and require review by the platform operator before launch.', sections: [['Using LENS', 'Public place information is provided to help people discover places and is not a guarantee of current availability, safety, suitability or service quality. Confirm important details directly with the place.'], ['Community contributions', 'Only share truthful, lawful, respectful experiences based on your own visit. Reviews may be held for moderation, reported or removed under the Community Guidelines. Do not impersonate others or publish private information.'], ['Independent platform', 'LENS is an independent public-review platform. Business ownership, employment or affiliation does not grant review, rating, moderation, ranking or reputation-management privileges. Legitimate criticism cannot be suppressed by a listed organization.'], ['Questions', 'Final terms, operating entity, governing law and dispute process must be published before a public launch. For questions about this draft, contact hello@lens.place.']] },
+  privacy: { label: 'Privacy', title: <>Your privacy<br /><em>is personal.</em></>, intro: 'This privacy notice explains how LENS collects, uses, stores, and protects personal information in alignment with Rwanda’s Law No. 058/2021 Relating to the Protection of Personal Data and Privacy.', sections: [['Account and authentication providers', 'When you sign in with Google, Firebase Authentication (Google LLC) verifies your identity token before LENS creates your session. For email and password accounts, LENS stores salted bcrypt password hashes on its backend server — plaintext passwords are never stored. Session cookies use HttpOnly and SameSite safeguards.'], ['Database and platform records', 'LENS stores user profiles, saved places, collections, review submissions, moderation reports, appeals, and contact inquiries in a MongoDB database operated by LENS. Published reviews and profiles marked public are visible to visitors; pending or rejected reviews, private notes, saved lists, and account security data are access-controlled.'], ['Media, maps, fonts, and optional location', 'Uploaded review photos are stored with review visibility checks. Interactive maps use OpenStreetMap tiles (Leaflet), web typography uses Google Fonts, and place imagery is served directly from LENS. If you opt in to browser location access for nearby search, coordinates are used only to sort results and are not stored in your profile.'], ['Data retention and deletion', 'We retain account data while your account remains active. Contact inquiries are retained for up to 24 months for support and safety auditing. You may delete your account at any time from Account settings, which removes personal account records and uploaded media while anonymizing published community reviews to preserve directory integrity.'], ['Your rights under Law No. 058/2021', 'You have the right to access, rectify, export, restrict processing of, object to, or request erasure of your personal data, and to lodge a complaint with Rwanda’s National Cyber Security Authority (NCSA) Data Protection and Privacy Office. Contact hello@lens.place or safety@lens.place for any privacy request.']] },
+  terms: { label: 'Terms', title: <>A few ground<br /><em>rules.</em></>, intro: 'These terms govern your access to and use of LENS, an independent place-discovery and community review platform operating from Kigali, Rwanda under the laws of the Republic of Rwanda.', sections: [['Using LENS', 'Public place listings, addresses, opening hours, and directions are provided to help people discover places and are not a guarantee of current availability, safety, suitability, or service quality. Always confirm essential details directly with the venue.'], ['Community contributions', 'Only share truthful, lawful, respectful experiences based on your own visit. Reviews are screened for minimum quality and moderated before publication under the Community Guidelines. Harassment, spam, fabricated content, impersonation, and exposing private personal data are prohibited.'], ['Independent platform', 'LENS is an independent public-review platform. Business ownership, employment, or affiliation does not grant review, rating, moderation, ranking, or reputation-management privileges. Legitimate criticism cannot be suppressed by a listed organization.'], ['Contact and governing law', 'These terms are governed by the laws of the Republic of Rwanda, with competent jurisdiction in Kigali. For legal, operator, or support inquiries, contact hello@lens.place.']] },
   guidelines: { label: 'Community Guidelines', title: <>A community<br />with <em>care.</em></>, intro: 'LENS works best when experiences help people make informed decisions without diminishing the people or places being discussed. Submitted reviews are moderated before publication.', sections: [['Be honest about your experience', 'Share what you personally observed. Be clear about when you visited, and don’t present guesses as facts.'], ['Be specific and useful', 'Describe details that help someone know what to expect. Respect privacy and don’t publish personal contact details or identifying information about private individuals.'], ['Disagree without harm', 'Critical feedback is welcome. Harassment, threats, hate, discrimination, intimidation and deliberately misleading content are not.'], ['No conflicts or manipulation', 'Do not review on behalf of a place or manipulate community feedback. Ownership, employment or institutional affiliation never grants access to review controls, ranking privileges or moderation decisions.'], ['Reporting and moderation', 'Use the report control on a published review or contact safety@lens.place if something seems unsafe, misleading or inappropriate. Authorized LENS moderators may publish, reject or remove content under these guidelines.']] },
   'review-policy': { label: 'Review Policy', title: <>Reviews with<br /><em>context.</em></>, intro: 'LENS reviews are first-hand accounts from community members, not paid endorsements or business-controlled testimonials.', sections: [['First-hand experience', 'Reviews should reflect the author’s genuine experience of a place. Be specific, fair and clear about what you personally observed. Do not impersonate others, buy or sell reviews, coordinate rating campaigns, or review a place where you have a material undisclosed conflict.'], ['New-place submissions', 'You may include a review draft when submitting a missing place. The listing is checked and approved independently; only then does the linked review enter the normal review-moderation queue. It remains private until it separately passes policy checks.'], ['Ratings calculation', 'A place’s displayed overall rating is the arithmetic mean of the overall ratings on currently published reviews only. Pending, rejected, hidden or deleted reviews do not contribute. The count and rating distribution reflect those published reviews; small samples are labelled as early community context. Category criteria are shown separately and do not silently change the overall score.'], ['Critical feedback is protected', 'A negative rating, critical opinion, disagreement, embarrassment or reputational impact is not a policy violation and is not sufficient grounds for removal. Businesses and institutions cannot delete reviews, control visibility, access private reviewer information or influence moderators.'], ['Edits and visibility', 'An author edit returns a published review to moderation. A moderator may hold content while checking a specific reported policy concern; removals require evidence of an actual Community Guidelines violation and a recorded reason.'], ['Photos and evidence', 'Only photographs relevant to the reviewed place and visit should be submitted. Images exposing private information, misrepresenting the place or violating rights may be hidden or removed under the same evidence-based rules.']] },
   'moderation-policy': { label: 'Moderation Policy', title: <>Fair rules,<br /><em>recorded decisions.</em></>, intro: 'Moderation safeguards the community; it is not a reputation-management service for listed organisations.', sections: [['Reports', 'Members can report suspicious or fake reviews, harassment, spam or advertising, exposed personal information, impersonation, irrelevant content, misleading photographs and other policy concerns. Include the specific content, reason and, where useful, a secure public evidence link. Reports are confidential to the reporter and authorized staff.'], ['Evidence-based review', 'Moderators examine the reported content and relevant context. A report alone does not establish a violation. Moderators may request more information, dismiss unsupported reports, publish compliant content, or remove content only when a specific published rule was violated. Negative criticism is protected.'], ['Decisions and measures', 'Moderation decisions record the responsible staff member, affected record, timestamp, policy basis and explanation. Depending on the evidence and severity, staff may issue a warning or a time-limited or permanent account restriction. Moderators cannot rewrite a review’s text or ratings.'], ['Response and accountability', 'The administration dashboard reports live queue totals and measured response times; targets are operational goals, not guaranteed outcomes. Moderation history and audit records are access-controlled and append-only. Affected members can appeal decisions through the LENS appeals process.']] },
@@ -706,7 +831,7 @@ function PolicyPage({ type }) {
   }, [type]);
   return <Layout><div className="policy-page page-shell"><p className="eyebrow"><span className="eyebrow-line" /> LENS principles</p><h1>{policy.title}</h1><p className="policy-intro">{policy.intro}</p>
     {guidelineError && <p className="form-error" role="alert">The live guideline document could not be loaded: {guidelineError}</p>}
-    <p className="last-updated">{guideline ? `Community Guidelines · Version ${guideline.version} · Updated ${new Date(guideline.updated_at).toLocaleDateString()}` : 'Preview draft · December 2026'}</p>
+    <p className="last-updated">{guideline ? `Community Guidelines · Version ${guideline.version} · Updated ${new Date(guideline.updated_at).toLocaleDateString()}` : 'Effective · December 2026'}</p>
     {type === 'guidelines' && guideline
       ? <div className="policy-content">{guideline.body.split(/\n{2,}/).filter(Boolean).map((text, index) => <section key={`${guideline.version}-${index}`}><span className="policy-index">{String(index + 1).padStart(2, '0')}</span><div><p>{text}</p></div></section>)}</div>
       : <div className="policy-content">{policy.sections.map(([title, text], index) => <section key={title}><span className="policy-index">0{index + 1}</span><div><h2>{title}</h2><p>{text}</p></div></section>)}</div>}
@@ -731,14 +856,20 @@ function ContributionRoute({ children }) {
 
 function PageMetadata() {
   const { pathname } = useLocation();
+  const { places } = usePlaceData();
   useEffect(() => {
     const metadata = {
       '/': ['LENS — See. Review. Discover.', 'Discover places through real community experiences. Find the places that make a city feel like itself.'],
-      '/explore': ['Explore places worth knowing | LENS', 'Search places, browse categories and discover community-reviewed places.'],
+      '/explore': ['Explore places worth knowing | LENS', 'Search places, browse categories and discover community-reviewed places across Kigali.'],
+      '/community': ['Community contributors | LENS', 'Meet LENS contributors sharing honest place reviews and curated collections.'],
       '/saved': ['Saved places | LENS', 'Keep the places you want to remember in one personal list.'],
       '/about': ['About LENS | Independent place discovery', 'LENS helps people discover places through honest experiences and independent community reviews.'],
       '/help': ['Help and contact | LENS', 'Contact LENS, report a concern or find answers about place discovery and reviews.'],
-      '/privacy': ['Privacy policy | LENS', 'Read how LENS handles account information, contributions and privacy.'],
+      '/sign-in': ['Sign in | LENS', 'Sign in to save places, share reviews, and manage your LENS account.'],
+      '/sign-up': ['Create an account | LENS', 'Join LENS to save favorite places and share first-hand community experiences.'],
+      '/forgot-password': ['Reset password | LENS', 'Request account recovery assistance for your LENS account.'],
+      '/reset-password': ['Choose a new password | LENS', 'Securely update your LENS account password.'],
+      '/privacy': ['Privacy policy | LENS', 'Read how LENS handles account information, contributions, and privacy under Rwanda Law No. 058/2021.'],
       '/terms': ['Terms of service | LENS', 'Review the terms for using LENS place discovery and community reviews.'],
       '/guidelines': ['Community guidelines | LENS', 'The community rules that make LENS reviews useful, fair and respectful.'],
       '/review-policy': ['Review policy | LENS', 'How LENS reviews are submitted, moderated and used to calculate public ratings.'],
@@ -746,24 +877,88 @@ function PageMetadata() {
       '/listing-corrections': ['Listing correction policy | LENS', 'How factual listing changes and new-place suggestions are reviewed independently.'],
       '/appeals-policy': ['Appeals process | LENS', 'How members can ask for an independent review of eligible moderation decisions.'],
     };
-    const pathKey = pathname.toLowerCase();
+    const pathKey = pathname.replace(/\/+$/, '').toLowerCase() || '/';
     const placeSlug = pathKey.match(/^\/places\/([^/]+)$/)?.[1];
-    const placeName = placeSlug && (
+    const matchedPlace = placeSlug ? places.find((item) => item.slug === placeSlug || item.id === placeSlug) : null;
+    const placeName = matchedPlace?.name || (placeSlug && (
       document.querySelector('.detail-top h1')?.textContent?.trim()
       || placeSlug.split('-').map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ')
-    );
-    const isPrivate = /^\/(admin|moderation|settings|account|notifications|contributions|appeals|saved|write-review|suggest-place|sign-in|sign-up|forgot-password|reset-password|auth\/callback)(\/|$)/.test(pathKey)
+    ));
+    const profileHandle = pathKey.match(/^\/profile\/([^/]+)$/)?.[1];
+    const isKnownRoute = Boolean(metadata[pathKey])
+      || Boolean(placeSlug)
+      || Boolean(profileHandle)
+      || /^\/collections\/[^/]+$/.test(pathKey)
+      || /^\/(admin|moderation|settings|account|notifications|contributions|appeals|saved|write-review|suggest-place|auth\/callback|profile)(\/|$)/.test(pathKey)
+      || /^\/places\/[^/]+\/correct$/.test(pathKey);
+    const isPrivate = !isKnownRoute
+      || /^\/(admin|moderation|settings|account|notifications|contributions|appeals|saved|write-review|suggest-place|sign-in|sign-up|forgot-password|reset-password|auth\/callback)(\/|$)/.test(pathKey)
       || pathKey === '/profile'
       || /^\/places\/[^/]+\/correct$/.test(pathKey);
-    const [title, description] = placeName
-      ? [`${placeName} — Place details | LENS`, `Explore ${placeName}, read community experiences and plan a visit with LENS.`]
-      : metadata[pathKey] || ['LENS — See. Review. Discover.', 'Discover places through real community experiences.'];
+
+    let title;
+    let description;
+    if (matchedPlace || placeName) {
+      title = `${placeName} — Place details | LENS`;
+      description = matchedPlace?.description
+        ? `${matchedPlace.description.slice(0, 145)}${matchedPlace.description.length > 145 ? '…' : ''}`
+        : `Explore ${placeName}, read community experiences and plan a visit with LENS.`;
+    } else if (profileHandle) {
+      title = `@${profileHandle} — Contributor profile | LENS`;
+      description = `View public places reviewed and collections shared by @${profileHandle} on LENS.`;
+    } else if (metadata[pathKey]) {
+      [title, description] = metadata[pathKey];
+    } else if (!isKnownRoute) {
+      title = 'Page not found | LENS';
+      description = 'The requested page could not be found on LENS.';
+    } else {
+      title = 'LENS — See. Review. Discover.';
+      description = 'Discover places through real community experiences.';
+    }
+
+    const origin = window.location.origin;
+    const canonicalUrl = `${origin}${pathname}`;
+    const ogImage = matchedPlace?.coverImageUrl
+      ? (matchedPlace.coverImageUrl.startsWith('http') ? matchedPlace.coverImageUrl : `${origin}${matchedPlace.coverImageUrl}`)
+      : `${origin}/assets/og-image.jpg`;
+
     document.title = title;
     document.querySelector('meta[name="description"]')?.setAttribute('content', description);
     document.querySelector('meta[property="og:title"]')?.setAttribute('content', title);
     document.querySelector('meta[property="og:description"]')?.setAttribute('content', description);
+    document.querySelector('meta[property="og:url"]')?.setAttribute('content', canonicalUrl);
+    document.querySelector('meta[property="og:image"]')?.setAttribute('content', ogImage);
+    document.querySelector('meta[name="twitter:title"]')?.setAttribute('content', title);
+    document.querySelector('meta[name="twitter:description"]')?.setAttribute('content', description);
+    document.querySelector('meta[name="twitter:image"]')?.setAttribute('content', ogImage);
+    document.querySelector('link[rel="canonical"]')?.setAttribute('href', canonicalUrl);
     document.querySelector('meta[name="robots"]')?.setAttribute('content', isPrivate ? 'noindex,nofollow' : 'index,follow');
-  }, [pathname]);
+
+    const jsonLdId = 'lens-place-jsonld';
+    document.getElementById(jsonLdId)?.remove();
+    if (matchedPlace) {
+      const schema = {
+        '@context': 'https://schema.org',
+        '@type': 'LocalBusiness',
+        name: matchedPlace.name,
+        description: matchedPlace.description,
+        url: canonicalUrl,
+        image: ogImage,
+        ...(matchedPlace.address ? { address: { '@type': 'PostalAddress', streetAddress: matchedPlace.address, addressCountry: 'RW' } } : {}),
+        ...(matchedPlace.phone ? { telephone: matchedPlace.phone } : {}),
+        ...(matchedPlace.latitude != null && matchedPlace.longitude != null ? { geo: { '@type': 'GeoCoordinates', latitude: matchedPlace.latitude, longitude: matchedPlace.longitude } } : {}),
+        ...(matchedPlace.reviewCount > 0 && matchedPlace.averageRating != null ? { aggregateRating: { '@type': 'AggregateRating', ratingValue: matchedPlace.averageRating, reviewCount: matchedPlace.reviewCount } } : {}),
+      };
+      const script = document.createElement('script');
+      script.type = 'application/ld+json';
+      script.id = jsonLdId;
+      script.textContent = JSON.stringify(schema);
+      document.head.appendChild(script);
+    }
+    return () => {
+      document.getElementById(jsonLdId)?.remove();
+    };
+  }, [pathname, places]);
   return null;
 }
 
@@ -773,6 +968,7 @@ function App() {
   return <><PageMetadata /><Routes>
     <Route path="/" element={<Home />} />
     <Route path="/explore" element={<Explore />} />
+    <Route path="/community" element={<Community />} />
     <Route path="/places/:id" element={<PlaceDetails />} />
     <Route path="/places/:id/correct" element={<ProtectedRoute><Layout><PlaceSubmissions mode="correction" /></Layout></ProtectedRoute>} />
     <Route path="/suggest-place" element={<ContributionRoute><PlaceSubmissions /></ContributionRoute>} />

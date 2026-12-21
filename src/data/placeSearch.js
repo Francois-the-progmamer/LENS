@@ -1,11 +1,40 @@
 import { supabase } from '../lib/supabase';
+import { categories as localCategories } from '../data';
+
+const categoryImageByName = new Map(localCategories.map((c) => [c.name, c.image]));
+
+function dedupeParts(parts) {
+  const seen = new Set();
+  return parts.filter(Boolean).filter((part) => {
+    const key = String(part).trim().toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function formatOpeningHours(row) {
+  if (!row.opening_hours_verified_at || !Array.isArray(row.opening_hours) || !row.opening_hours.length) return '';
+  const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const allDayEveryday = row.opening_hours.length === 7 && row.opening_hours.every((h) => h.all_day && !h.is_closed);
+  if (allDayEveryday) return 'Open 24 hours daily';
+  return row.opening_hours.map((item) => {
+    const day = weekdays[item.weekday] || '';
+    if (item.is_closed) return `${day}: Closed`;
+    if (item.all_day) return `${day}: 24h`;
+    return `${day}: ${item.opens_at?.slice(0, 5) || ''}–${item.closes_at?.slice(0, 5) || ''}${item.closes_next_day ? ' (+1)' : ''}`;
+  }).join(' · ');
+}
 
 function placeFromSearchRow(row) {
   const contacts = row.contacts || [];
   const primaryPhoto = (row.photos || []).find((photo) => photo.is_cover) || (row.photos || [])[0];
   const photoUrl = primaryPhoto?.source_url
+    || (primaryPhoto?.object_path?.startsWith('/') ? primaryPhoto.object_path : '')
     || (primaryPhoto?.object_path ? supabase.storage.from('place-media').getPublicUrl(primaryPhoto.object_path).data.publicUrl : '');
-  const addressParts = [
+  const categoryFallback = categoryImageByName.get(row.category_name) || '/assets/kigali-buildings.svg';
+  const coverImageUrl = row.cover_image_url || photoUrl || '';
+  const addressParts = dedupeParts([
     row.address_line1,
     row.address_line2,
     row.neighbourhood,
@@ -13,7 +42,13 @@ function placeFromSearchRow(row) {
     row.district,
     row.region,
     row.country_name || row.country_code,
-  ].filter(Boolean);
+  ]);
+  const locationParts = dedupeParts([
+    row.neighbourhood,
+    row.locality,
+    row.region,
+    row.country_name || row.country_code,
+  ]);
 
   return {
     id: row.id,
@@ -24,14 +59,15 @@ function placeFromSearchRow(row) {
     categorySlug: row.category_slug,
     subcategory: row.subcategory_name || '',
     subcategorySlug: row.subcategory_slug || '',
-    location: [row.neighbourhood, row.locality, row.region, row.country_name || row.country_code].filter(Boolean).join(', '),
+    location: locationParts.join(', '),
     address: addressParts.join(', '),
     description: row.description || '',
-    image: '/assets/kigali-buildings.svg',
-    coverImageUrl: row.cover_image_url || photoUrl,
+    image: categoryFallback,
+    coverImageUrl,
     imageAlt: primaryPhoto?.alt_text || row.name,
+    imageIsRepresentative: !coverImageUrl,
     tags: row.features || [],
-    hours: '',
+    hours: formatOpeningHours(row),
     phone: contacts.find((contact) => contact.kind === 'phone')?.value || '',
     email: contacts.find((contact) => contact.kind === 'email')?.value || '',
     website: contacts.find((contact) => contact.kind === 'website')?.value || row.website_url || '',

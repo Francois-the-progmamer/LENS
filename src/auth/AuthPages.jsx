@@ -218,7 +218,7 @@ export function AuthPage({ mode }) {
     <form className="auth-form" onSubmit={submit}>
       {isSignup && <label className="form-section"><span className="field-label">Your name</span><input name="name" autoComplete="name" required maxLength="80" placeholder="How should we call you?" /></label>}
       <label className="form-section"><span className="field-label">Email address</span><input type="email" name="email" autoComplete="email" required maxLength="254" placeholder="you@example.com" /></label>
-      <label className="form-section"><span className="field-label">Password</span><span className="password-wrap"><input type={passwordVisible ? 'text' : 'password'} name="password" autoComplete={isSignup ? 'new-password' : 'current-password'} minLength="12" maxLength="128" required placeholder="At least 12 characters" /><button type="button" className="password-toggle" onClick={() => setPasswordVisible(!passwordVisible)} aria-label={passwordVisible ? 'Hide password' : 'Show password'}>{passwordVisible ? <EyeOff size={17} /> : <Eye size={17} />}</button></span><small className="password-help">Use at least 12 characters. Avoid reusing a password from another site.</small></label>
+      <label className="form-section"><span className="field-label">Password</span><span className="password-wrap"><input type={passwordVisible ? 'text' : 'password'} name="password" autoComplete={isSignup ? 'new-password' : 'current-password'} minLength={isSignup ? '12' : undefined} maxLength="128" required placeholder={isSignup ? 'At least 12 characters' : 'Enter your password'} /><button type="button" className="password-toggle" onClick={() => setPasswordVisible(!passwordVisible)} aria-label={passwordVisible ? 'Hide password' : 'Show password'}>{passwordVisible ? <EyeOff size={17} /> : <Eye size={17} />}</button></span>{isSignup && <small className="password-help">Use at least 12 characters. Avoid reusing a password from another site.</small>}</label>
       {isSignup && <label className="checkbox-field auth-check"><input type="checkbox" required /><span>I agree to the <Link to="/terms">Terms</Link> and <Link to="/privacy">Privacy Policy</Link>.</span></label>}
       {!isSignup && <Link className="forgot-link" to={`/forgot-password?next=${encodeURIComponent(returnTo)}`}>Forgot your password?</Link>}
       <button className="button button-dark auth-submit" type="submit" disabled={submitting}>{submitting ? 'Please wait…' : isSignup ? 'Create account' : 'Sign in'} <ArrowRight size={16} /></button>
@@ -252,7 +252,7 @@ function ResendVerification({ email }) {
 }
 
 export function ForgotPassword() {
-  const { configured } = useAuth();
+  const { configured, emailDeliveryEnabled } = useAuth();
   const [searchParams] = useSearchParams();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -261,6 +261,11 @@ export function ForgotPassword() {
   const submit = async (event) => {
     event.preventDefault();
     setError('');
+    setMessage('');
+    if (!emailDeliveryEnabled) {
+      setError('Automated password recovery email is not configured on this server yet. Contact hello@lens.place or sign in with Google if your account uses it.');
+      return;
+    }
     setSubmitting(true);
     const email = String(new FormData(event.currentTarget).get('email') || '').trim().toLowerCase();
     try {
@@ -276,11 +281,12 @@ export function ForgotPassword() {
     }
   };
 
-  return <AuthLayout><p className="eyebrow">Account recovery</p><h1>Reset your password.</h1><p>We’ll send a secure recovery link if an account matches your email.</p>
+  return <AuthLayout><p className="eyebrow">Account recovery</p><h1>Reset your password.</h1><p>{emailDeliveryEnabled ? 'We’ll send a secure recovery link if an account matches your email.' : 'Automated recovery emails are currently unavailable on this environment. You can still sign in with Google or contact hello@lens.place for assistance.'}</p>
     {!configured ? <BackendNotice /> : <>
+      {!emailDeliveryEnabled && <p className="provider-note" role="status">Transactional email delivery (SMTP) has not been configured yet on this server.</p>}
       {message && <p className="auth-feedback" role="status">{message}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
-      <form className="auth-form" onSubmit={submit}><label className="form-section"><span className="field-label">Email address</span><input type="email" name="email" autoComplete="email" required maxLength="254" placeholder="you@example.com" /></label><button className="button button-dark auth-submit" type="submit" disabled={submitting}>{submitting ? 'Sending…' : 'Send recovery link'} <ArrowRight size={16} /></button></form>
+      <form className="auth-form" onSubmit={submit}><label className="form-section"><span className="field-label">Email address</span><input type="email" name="email" autoComplete="email" required maxLength="254" placeholder="you@example.com" /></label><button className="button button-dark auth-submit" type="submit" disabled={submitting || !emailDeliveryEnabled}>{submitting ? 'Sending…' : 'Send recovery link'} <ArrowRight size={16} /></button></form>
     </>}
     <p className="auth-switch"><Link to={`/sign-in?next=${encodeURIComponent(returnTo)}`}>Back to sign in <ArrowRight size={14} /></Link></p>
   </AuthLayout>;
