@@ -106,3 +106,27 @@ export function reauthCodeEmailTemplate({ code }) {
     </div>`,
   };
 }
+
+export function notificationEmailTemplate({ title, body, targetUrl, ctaLabel = 'Open LENS' }) {
+  const safeTitle = String(title || 'New update on LENS').trim().slice(0, 140);
+  const safeBody = String(body || '').trim().slice(0, 1000);
+  const safeUrl = sanitizeExternalUrl(targetUrl);
+  const escapedTitle = escapeHtml(safeTitle);
+  const escapedBody = escapeHtml(safeBody);
+  const escapedCta = escapeHtml(String(ctaLabel || 'Open LENS').slice(0, 40));
+  const actionHtml = safeUrl
+    ? `<p style="margin:24px 0;"><a href="${escapeHtml(safeUrl)}" style="display:inline-block;padding:12px 22px;background:#263d53;color:#ffffff;text-decoration:none;font-weight:700;">${escapedCta}</a></p>`
+    : '';
+  const actionText = safeUrl ? `\n\n${ctaLabel}: ${safeUrl}` : '';
+  return {
+    subject: `LENS: ${safeTitle}`,
+    text: `${safeTitle}\n\n${safeBody}${actionText}\n\nYou can manage your notification preferences anytime in your LENS account settings.\n`,
+    html: `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;color:#263746;line-height:1.6;">
+      <h2 style="color:#263d53;">${escapedTitle}</h2>
+      <p>${escapedBody}</p>
+      ${actionHtml}
+      <p style="font-size:12px;color:#71808b;">You can manage your notification preferences anytime in your LENS account settings.</p>
+    </div>`,
+  };
+}
+

@@ -15,6 +15,12 @@ const RUNTIME_SUPPLIED_VARS = new Set([
   'LENS_USE_MOCK_DB',
   'LENS_DATA_PATH',
   'LENS_UPLOAD_DIR',
+  // Built-in Vite import.meta.env constants
+  'PROD',
+  'DEV',
+  'MODE',
+  'SSR',
+  'BASE_URL',
 ]);
 
 async function walkFiles(dir, out = []) {

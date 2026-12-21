@@ -52,3 +52,10 @@ export const imageUrl = (id) => {
   }
   return '/assets/kigali-buildings.svg';
 };
+
+export const PREVIEW_DATA_SOURCES = new Set(['preview', 'preview_seed', 'launch_seed']);
+
+export function isPreviewDataSource(dataSource) {
+  return PREVIEW_DATA_SOURCES.has(String(dataSource || '').trim().toLowerCase());
+}
+

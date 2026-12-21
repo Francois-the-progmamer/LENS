@@ -1,5 +1,5 @@
 import { supabase } from '../lib/supabase';
-import { categories as localCategories } from '../data';
+import { categories as localCategories, isPreviewDataSource } from '../data';
 
 const categoryImageByName = new Map(localCategories.map((c) => [c.name, c.image]));
 
@@ -27,6 +27,7 @@ function formatOpeningHours(row) {
 }
 
 function placeFromSearchRow(row) {
+  const isPreviewRow = row.is_preview === true || isPreviewDataSource(row.data_source);
   const contacts = row.contacts || [];
   const primaryPhoto = (row.photos || []).find((photo) => photo.is_cover) || (row.photos || [])[0];
   const photoUrl = primaryPhoto?.source_url
@@ -78,12 +79,12 @@ function placeFromSearchRow(row) {
     ratingDistribution: row.rating_distribution || {},
     priceLevel: row.price_level,
     operatingStatus: row.operating_status,
-    verificationStatus: row.verification_status,
+    verificationStatus: isPreviewRow ? 'unverified' : (row.verification_status || 'unverified'),
     dataSource: row.data_source,
     distanceKm: row.distance_km,
     lastReviewedAt: row.last_reviewed_at,
     photoPath: primaryPhoto?.object_path || '',
-    isPreview: false,
+    isPreview: isPreviewRow,
   };
 }
 

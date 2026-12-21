@@ -4,5 +4,12 @@ dist/
 .env.*
 !.env.example
 .lens-data.json
+.lens-data.json.tmp
 public/uploads/
+backups/
+dump/
+*.archive
+*.archive.gz
+*.dump
+*.bak
 npm-debug.log*

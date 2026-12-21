@@ -45,6 +45,15 @@ jobs:
       - name: Run Vite proxy and API port smoke test
         run: npm run test:proxy
 
+      - name: Run preview data and production data-source tests
+        run: npm run test:data
+
+      - name: Run backup, checksum verification, and restore tests
+        run: npm run test:backup
+
+      - name: Run end-to-end notification delivery tests
+        run: npm run test:notifications
+
       - name: Run database migration and authorization checks
         run: npm run test:db
 

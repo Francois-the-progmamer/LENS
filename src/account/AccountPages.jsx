@@ -423,6 +423,7 @@ export function NotificationsPage() {
       const { error: updateError } = await supabase.from('notifications').update({ read_at: now }).eq('id', id).eq('user_id', user.id);
       if (updateError) throw updateError;
       setNotifications((current) => current.map((item) => item.id === id ? { ...item, read_at: now } : item));
+      window.dispatchEvent(new Event('lens:notifications-updated'));
     } catch (updateError) {
       setError(updateError.message || 'This notification could not be marked as read.');
     }
@@ -435,6 +436,7 @@ export function NotificationsPage() {
         .eq('user_id', user.id).is('read_at', null);
       if (updateError) throw updateError;
       setNotifications((current) => current.map((item) => ({ ...item, read_at: item.read_at || now })));
+      window.dispatchEvent(new Event('lens:notifications-updated'));
     } catch (updateError) {
       setError(updateError.message || 'Unread notifications could not be marked as read.');
     }

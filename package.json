@@ -16,8 +16,11 @@
     "test:staff": "node scripts/test-staff-bootstrap.mjs",
     "test:api": "node scripts/test-api-security.mjs",
     "test:proxy": "node scripts/test-proxy-smoke.mjs",
+    "test:data": "node scripts/test-data-source.mjs",
+    "test:backup": "node scripts/test-backup-restore.mjs",
+    "test:notifications": "node scripts/test-notifications.mjs",
     "test:db": "node scripts/test-database.mjs",
-    "test:all": "npm run check:config && npm run test:staff && npm run test:api && npm run test:proxy && npm run test:db"
+    "test:all": "npm run check:config && npm run test:staff && npm run test:api && npm run test:proxy && npm run test:data && npm run test:backup && npm run test:notifications && npm run test:db"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.1",

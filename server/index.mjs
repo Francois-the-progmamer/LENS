@@ -26,6 +26,7 @@ import { ensureAccount } from './seed-account.mjs';
 import { validateStaffPassword } from './staff-security.mjs';
 import {
   isEmailConfigured,
+  notificationEmailTemplate,
   passwordResetEmailTemplate,
   reauthCodeEmailTemplate,
   sendMail,
@@ -454,9 +455,108 @@ function requireRole(...allowed) {
   };
 }
 
+const PREVIEW_DATA_SOURCES = new Set(['preview', 'preview_seed', 'launch_seed']);
+
+export function isPreviewDataSource(dataSource) {
+  return PREVIEW_DATA_SOURCES.has(String(dataSource || '').trim().toLowerCase());
+}
+
+const DEFAULT_NOTIFICATION_PREFS = {
+  in_app_helpful_votes: true,
+  in_app_replies: true,
+  in_app_follows: true,
+  email_review_updates: true,
+  email_replies: true,
+  email_place_updates: false,
+  product_announcements: false,
+};
+
+async function getEffectiveNotificationPrefs(userId) {
+  const stored = userId ? await collections.notificationPreferences.findOne({ userId }) : null;
+  const prefs = { ...DEFAULT_NOTIFICATION_PREFS };
+  if (stored) {
+    for (const key of Object.keys(DEFAULT_NOTIFICATION_PREFS)) {
+      if (Object.hasOwn(stored, key) && typeof stored[key] === 'boolean') {
+        prefs[key] = stored[key];
+      }
+    }
+  }
+  return prefs;
+}
+
+async function createNotification({
+  userId,
+  actorId = null,
+  kind,
+  title,
+  body,
+  targetPath = null,
+  relatedId = null,
+  prefKey = null,
+  emailPrefKey = null,
+  emailCtaLabel = 'Open LENS',
+}) {
+  const targetUserId = userId ? String(userId) : '';
+  if (!targetUserId) return null;
+  if (actorId && String(actorId) === targetUserId) return null;
+
+  const prefs = (prefKey || emailPrefKey)
+    ? await getEffectiveNotificationPrefs(targetUserId)
+    : DEFAULT_NOTIFICATION_PREFS;
+
+  let created = null;
+  const inAppAllowed = !prefKey || prefs[prefKey] !== false;
+  if (inAppAllowed) {
+    const cleanRelatedId = relatedId != null && String(relatedId).trim() ? String(relatedId) : null;
+    if (cleanRelatedId) {
+      const existing = await collections.notifications.findOne({
+        userId: targetUserId,
+        kind,
+        relatedId: cleanRelatedId,
+      });
+      if (existing) return existing;
+    }
+    created = {
+      _id: randomUUID(),
+      userId: targetUserId,
+      kind,
+      title: String(title || '').trim().slice(0, 140),
+      body: String(body || '').trim().slice(0, 1000),
+      targetPath: targetPath ? sanitizeSafeRedirect(targetPath) : null,
+      relatedId: cleanRelatedId,
+      readAt: null,
+      createdAt: new Date(),
+    };
+    await collections.notifications.insertOne(created);
+  }
+
+  if (emailPrefKey && prefs[emailPrefKey] === true && isEmailConfigured()) {
+    try {
+      const recipient = await collections.users.findOne({ _id: targetUserId });
+      if (recipient?.email) {
+        const targetUrl = targetPath ? `${getAppUrl()}${sanitizeSafeRedirect(targetPath)}` : getAppUrl();
+        const template = notificationEmailTemplate({
+          title,
+          body,
+          targetUrl,
+          ctaLabel: emailCtaLabel,
+        });
+        await sendMail({ to: recipient.email, ...template });
+      }
+    } catch (mailError) {
+      console.warn('[LENS] Optional notification email failed:', mailError?.message || mailError);
+    }
+  }
+
+  return created;
+}
+
 async function publicPlace(place) {
   if (!place) return null;
   const placeId = place._id?.toHexString?.() || String(place._id);
+  const dataSource = place.dataSource || 'community';
+  const isPreview = isPreviewDataSource(dataSource) || Boolean(place.isPreview);
+  const verificationStatus = isPreview ? 'unverified' : (place.verificationStatus || 'unverified');
   const [category, subcategory, address, contacts, openingHours, photos, reviewStats] = await Promise.all([
     place.categoryId ? collections.categories.findOne({ _id: toObjectId(place.categoryId) || place.categoryId }) : null,
     place.subcategoryId ? collections.categories.findOne({ _id: toObjectId(place.subcategoryId) || place.subcategoryId }) : null,
@@ -481,7 +581,7 @@ async function publicPlace(place) {
     address: address ? [address] : [],
     contacts: contacts.map((item) => ({ kind: item.kind, value: item.value, is_public: item.isPublic })),
     opening_hours: openingHours,
-    opening_hours_verified_at: place.openingHoursVerifiedAt || null,
+    opening_hours_verified_at: isPreview ? null : (place.openingHoursVerifiedAt || null),
     photos: photos.map((item) => ({
       object_path: item.objectPath,
       alt_text: item.altText,
@@ -495,9 +595,10 @@ async function publicPlace(place) {
     price_level: place.priceLevel ?? null,
     features: place.features || [],
     operating_status: place.operatingStatus || 'unknown',
-    verification_status: place.verificationStatus || 'unverified',
-    data_source: place.dataSource || 'community',
+    verification_status: verificationStatus,
+    data_source: dataSource,
     data_source_url: place.dataSourceUrl || '',
+    is_preview: isPreview,
     created_at: place.createdAt,
     updated_at: place.updatedAt,
     averageRating: rating?.averageRating != null ? Number(rating.averageRating.toFixed(2)) : null,
@@ -700,28 +801,30 @@ async function seedMinimumData() {
     closes_next_day: false,
   }));
 
-  if (usingMockDb || await collections.places.countDocuments() === 0) {
-    const subcategoriesByRoot = {
-      'eat-drink': [['cafes', 'Cafes'], ['restaurants', 'Restaurants'], ['bakeries', 'Bakeries']],
-      stay: [['guest-houses', 'Guest houses'], ['hotels', 'Hotels'], ['apartments', 'Apartments']],
-      health: [['clinics', 'Clinics'], ['pharmacies', 'Pharmacies'], ['wellness', 'Wellness']],
-      learn: [['schools', 'Schools'], ['universities', 'Universities'], ['training', 'Training']],
-      shop: [['markets', 'Markets'], ['fashion', 'Fashion'], ['groceries', 'Groceries']],
-      explore: [['parks', 'Parks'], ['galleries', 'Galleries'], ['landmarks', 'Landmarks']],
-      'get-around': [['bus', 'Bus'], ['taxi', 'Taxi'], ['bike', 'Bike']],
-      more: [['community-centres', 'Community centres'], ['venues', 'Venues'], ['services', 'Services']],
-    };
-    for (const [rootSlug, subcategoryRows] of Object.entries(subcategoriesByRoot)) {
-      const root = await collections.categories.findOne({ slug: rootSlug });
-      if (!root) continue;
-      for (const [slug, name] of subcategoryRows) {
-        await collections.categories.updateOne(
-          { slug },
-          { $set: { name, parentId: root._id.toHexString(), iconKey: 'Ellipsis', themeKey: root.themeKey, sortOrder: 10, isActive: true }, $setOnInsert: { createdAt: new Date() } },
-          { upsert: true },
-        );
-      }
+  const subcategoriesByRoot = {
+    'eat-drink': [['cafes', 'Cafes'], ['restaurants', 'Restaurants'], ['bakeries', 'Bakeries']],
+    stay: [['guest-houses', 'Guest houses'], ['hotels', 'Hotels'], ['apartments', 'Apartments']],
+    health: [['clinics', 'Clinics'], ['pharmacies', 'Pharmacies'], ['wellness', 'Wellness']],
+    learn: [['schools', 'Schools'], ['universities', 'Universities'], ['training', 'Training']],
+    shop: [['markets', 'Markets'], ['fashion', 'Fashion'], ['groceries', 'Groceries']],
+    explore: [['parks', 'Parks'], ['galleries', 'Galleries'], ['landmarks', 'Landmarks']],
+    'get-around': [['bus', 'Bus'], ['taxi', 'Taxi'], ['bike', 'Bike']],
+    more: [['community-centres', 'Community centres'], ['venues', 'Venues'], ['services', 'Services']],
+  };
+  for (const [rootSlug, subcategoryRows] of Object.entries(subcategoriesByRoot)) {
+    const root = await collections.categories.findOne({ slug: rootSlug });
+    if (!root) continue;
+    for (const [slug, name] of subcategoryRows) {
+      await collections.categories.updateOne(
+        { slug },
+        { $set: { name, parentId: root._id.toHexString(), iconKey: 'Ellipsis', themeKey: root.themeKey, sortOrder: 10, isActive: true }, $setOnInsert: { createdAt: new Date() } },
+        { upsert: true },
+      );
     }
+  }
+
+  const allowPreviewSeed = !isProduction || process.env.LENS_ALLOW_PREVIEW_SEED === 'true';
+  if (allowPreviewSeed && (usingMockDb || await collections.places.countDocuments() === 0)) {
 
     const launchPlaces = [
       {
@@ -868,12 +971,12 @@ async function seedMinimumData() {
         websiteUrl: item.websiteUrl || '',
         coverImageUrl: item.coverImageUrl,
         status: 'published',
-        verificationStatus: 'community_listed',
+        verificationStatus: 'unverified',
         dataSource: 'launch_seed',
         features: item.features,
         priceLevel: item.priceLevel,
         operatingStatus: item.operatingStatus,
-        openingHoursVerifiedAt: seededAt,
+        openingHoursVerifiedAt: null,
         updatedAt: seededAt,
       };
       let placeIdStr;
@@ -1927,6 +2030,17 @@ app.post('/api/admin/submissions/:id/approve', requireAuth, requireRole('adminis
     reason: 'Approved through Mongo moderation workflow',
     createdAt: new Date(),
   });
+  await createNotification({
+    userId: suggestion.requesterId,
+    actorId: req.authUser.id,
+    kind: 'place_update',
+    title: 'Your place submission is published',
+    body: `${suggestion.candidateName} is now live on LENS.`,
+    targetPath: `/places/${slug}`,
+    relatedId: id.toHexString(),
+    emailPrefKey: 'email_place_updates',
+    emailCtaLabel: 'View place',
+  });
   res.json({ placeId, reviewId, status: 'accepted' });
 });
 
@@ -1935,10 +2049,11 @@ app.post('/api/admin/submissions/:id/reject', requireAuth, requireRole('administ
   if (!id) return res.status(404).json({ message: 'Submission not found.' });
   const reason = String(req.body.reason || '').trim();
   if (reason.length < 10) return res.status(400).json({ message: 'Record a moderation reason of at least 10 characters.' });
-  const result = await collections.submissions.updateOne({ _id: id, status: 'pending' }, {
+  const suggestion = await collections.submissions.findOne({ _id: id, status: 'pending' });
+  if (!suggestion) return res.status(404).json({ message: 'Pending submission not found.' });
+  await collections.submissions.updateOne({ _id: id, status: 'pending' }, {
     $set: { status: 'rejected', reviewedBy: req.authUser.id, reviewedAt: new Date(), reviewNote: reason },
   });
-  if (!result.matchedCount) return res.status(404).json({ message: 'Pending submission not found.' });
   await collections.audit.insertOne({
     actorId: req.authUser.id,
     action: 'place_suggestion_rejected',
@@ -1946,6 +2061,17 @@ app.post('/api/admin/submissions/:id/reject', requireAuth, requireRole('administ
     entityId: id.toHexString(),
     reason,
     createdAt: new Date(),
+  });
+  await createNotification({
+    userId: suggestion.requesterId,
+    actorId: req.authUser.id,
+    kind: 'place_update',
+    title: 'Update on your place submission',
+    body: reason,
+    targetPath: '/contributions',
+    relatedId: id.toHexString(),
+    emailPrefKey: 'email_place_updates',
+    emailCtaLabel: 'View contributions',
   });
   res.json({ status: 'rejected' });
 });
@@ -1965,6 +2091,18 @@ app.post('/api/admin/reviews/:id/publish', requireAuth, requireRole('administrat
     entityId: review._id,
     reason,
     createdAt: new Date(),
+  });
+  const place = review.placeId ? await collections.places.findOne({ _id: toObjectId(review.placeId) || review.placeId }) : null;
+  await createNotification({
+    userId: review.authorId,
+    actorId: req.authUser.id,
+    kind: 'review_published',
+    title: 'Your review is published',
+    body: 'Your experience is now visible to the LENS community.',
+    targetPath: `/places/${place?.slug || review.placeId || ''}`,
+    relatedId: `review-published:${review._id}`,
+    emailPrefKey: 'email_review_updates',
+    emailCtaLabel: 'View your review',
   });
   res.json({ status: 'published' });
 });
@@ -2244,6 +2382,19 @@ app.post('/api/rpc/:name', async (req, res) => {
       reason,
       createdAt: now,
     });
+    const report = modCase.reportId ? await collections.reports.findOne({ _id: modCase.reportId }) : null;
+    if (report?.reporterId) {
+      await createNotification({
+        userId: report.reporterId,
+        actorId: req.authUser.id,
+        kind: 'security',
+        title: decision === 'request_information' ? 'More information is requested' : 'Your report was reviewed',
+        body: reason.slice(0, 500),
+        targetPath: '/appeals',
+        relatedId: `report-decision:${modCase.reportId}:${decision}`,
+        emailCtaLabel: 'View report update',
+      });
+    }
     return res.json({ status: nextStatus });
   }
   if (name === 'issue_account_action') {
@@ -2276,15 +2427,15 @@ app.post('/api/rpc/:name', async (req, res) => {
       reason,
       createdAt: now,
     });
-    await collections.notifications.insertOne({
-      _id: randomUUID(),
+    await createNotification({
       userId: targetUserId,
-      kind: 'moderation_action',
-      title: actionType === 'warn_user' ? 'Account policy warning' : 'Account restriction notice',
-      body: reason,
+      actorId: req.authUser.id,
+      kind: 'security',
+      title: actionType === 'warn_user' ? 'A moderation warning was issued' : 'An account restriction was issued',
+      body: reason.slice(0, 500),
       targetPath: '/appeals',
-      readAt: null,
-      createdAt: now,
+      relatedId: actionId,
+      emailCtaLabel: 'Review notice',
     });
     return res.json({ id: actionId });
   }
@@ -2362,6 +2513,16 @@ app.post('/api/rpc/:name', async (req, res) => {
         await collections.reviews.updateOne({ _id: action.targetId }, { $set: { status: 'published', publishedAt: now, updatedAt: now } });
       }
     }
+    await createNotification({
+      userId: appeal.appellantId,
+      actorId: req.authUser.id,
+      kind: 'security',
+      title: decision === 'accepted' ? 'Your appeal was accepted' : 'Your appeal was reviewed',
+      body: reason.slice(0, 500),
+      targetPath: '/appeals',
+      relatedId: appealId,
+      emailCtaLabel: 'View appeal decision',
+    });
     return res.json({ status: decision });
   }
   if (name === 'respond_to_report') {
@@ -2412,6 +2573,19 @@ app.post('/api/rpc/:name', async (req, res) => {
         },
         { upsert: true },
       );
+      if (targetVote === 'like' && review.authorId) {
+        const place = review.placeId ? await collections.places.findOne({ _id: toObjectId(review.placeId) || review.placeId }) : null;
+        await createNotification({
+          userId: review.authorId,
+          actorId: req.authUser.id,
+          kind: 'helpful_vote',
+          title: 'Someone found your review helpful',
+          body: 'A community member marked your experience as helpful.',
+          targetPath: place?.slug ? `/places/${place.slug}` : '/profile',
+          relatedId: `${reviewId}:${req.authUser.id}`,
+          prefKey: 'in_app_helpful_votes',
+        });
+      }
     }
     const counts = await syncReviewVoteCounts(reviewId);
     return res.json({ vote_type: targetVote, ...counts });
@@ -2427,14 +2601,14 @@ app.post('/api/rpc/:name', async (req, res) => {
     const commentId = String(req.body.target_comment_id || '');
     const comment = await collections.comments.findOne({ _id: commentId, status: 'pending' });
     if (!comment) return res.status(404).json({ message: 'Pending comment not found.' });
-    if (decision === 'publish' && !await collections.reviews.findOne({ _id: comment.reviewId, status: 'published' })) {
+    const review = await collections.reviews.findOne({ _id: comment.reviewId });
+    if (decision === 'publish' && (!review || review.status !== 'published')) {
       return res.status(409).json({ message: 'Comments can only be published on a published review.' });
     }
-    if (decision === 'publish' && comment.parentId && !await collections.comments.findOne({
-      _id: comment.parentId,
-      reviewId: comment.reviewId,
-      status: 'published',
-    })) {
+    const parentComment = comment.parentId
+      ? await collections.comments.findOne({ _id: comment.parentId, reviewId: comment.reviewId })
+      : null;
+    if (decision === 'publish' && comment.parentId && (!parentComment || parentComment.status !== 'published')) {
       return res.status(409).json({ message: 'Replies can only be published while their parent comment is public.' });
     }
     const reviewedAt = new Date();
@@ -2458,6 +2632,47 @@ app.post('/api/rpc/:name', async (req, res) => {
       reason,
       createdAt: reviewedAt,
     });
+    const place = review?.placeId ? await collections.places.findOne({ _id: toObjectId(review.placeId) || review.placeId }) : null;
+    const targetPath = place?.slug ? `/places/${place.slug}` : '/contributions';
+    await createNotification({
+      userId: comment.authorId,
+      actorId: req.authUser.id,
+      kind: 'review_moderation',
+      title: decision === 'publish' ? 'Your comment is published' : 'There is an update on your comment',
+      body: decision === 'publish' ? 'Your comment is now visible to the LENS community.' : reason,
+      targetPath,
+      relatedId: `comment-decision:${comment._id}`,
+    });
+    if (decision === 'publish') {
+      if (parentComment?.authorId && parentComment.authorId !== comment.authorId) {
+        await createNotification({
+          userId: parentComment.authorId,
+          actorId: comment.authorId,
+          kind: 'comment_reply',
+          title: 'Someone replied to your conversation',
+          body: 'A reply to your comment is now visible.',
+          targetPath,
+          relatedId: comment._id,
+          prefKey: 'in_app_replies',
+          emailPrefKey: 'email_replies',
+          emailCtaLabel: 'View reply',
+        });
+      }
+      if (review?.authorId && review.authorId !== comment.authorId && review.authorId !== parentComment?.authorId) {
+        await createNotification({
+          userId: review.authorId,
+          actorId: comment.authorId,
+          kind: 'comment_reply',
+          title: 'Someone commented on your review',
+          body: 'A new community comment on your review is now visible.',
+          targetPath,
+          relatedId: comment._id,
+          prefKey: 'in_app_replies',
+          emailPrefKey: 'email_replies',
+          emailCtaLabel: 'View comment',
+        });
+      }
+    }
     return res.json({ status });
   }
   if (name === 'edit_review') {
@@ -2607,6 +2822,9 @@ app.post('/api/rpc/:name', async (req, res) => {
     const pageSize = Math.min(50, Number(req.body.page_size || 20));
     const pageOffset = Number(req.body.page_offset || 0);
     let rows = await collections.places.find({ status: 'published' }).limit(500).toArray();
+    if (isProduction && process.env.LENS_ALLOW_PREVIEW_SEED !== 'true') {
+      rows = rows.filter((place) => !isPreviewDataSource(place.dataSource));
+    }
     const selected = [];
     for (const place of rows) {
       const address = await collections.addresses.findOne({ placeId: place._id.toHexString() });
@@ -2678,6 +2896,7 @@ app.post('/api/rpc/:name', async (req, res) => {
         verification_status: normalized.verification_status,
         data_source: normalized.data_source,
         data_source_url: normalized.data_source_url,
+        is_preview: normalized.is_preview,
         created_at: normalized.created_at,
         updated_at: normalized.updated_at,
         distance_km: null,
@@ -2914,6 +3133,18 @@ app.post('/api/rpc/:name', async (req, res) => {
       policyViolation: decision === 'remove' ? policyViolation : null,
       createdAt: reviewedAt,
     });
+    const place = review.placeId ? await collections.places.findOne({ _id: toObjectId(review.placeId) || review.placeId }) : null;
+    await createNotification({
+      userId: review.authorId,
+      actorId: req.authUser.id,
+      kind: decision === 'publish' ? 'review_published' : 'review_moderation',
+      title: decision === 'publish' ? 'Your review is published' : 'There is an update on your review',
+      body: decision === 'publish' ? 'Your experience is now visible to the LENS community.' : reason,
+      targetPath: decision === 'publish' ? `/places/${place?.slug || review.placeId || ''}` : '/profile',
+      relatedId: `review-decision:${review._id}:${decision}`,
+      emailPrefKey: 'email_review_updates',
+      emailCtaLabel: decision === 'publish' ? 'View your review' : 'Open profile',
+    });
     return res.json({ status });
   }
   if (name === 'decide_listing_submission') {
@@ -2975,6 +3206,22 @@ app.post('/api/rpc/:name', async (req, res) => {
         reason,
         createdAt: reviewedAt,
       });
+      if (correction.requesterId) {
+        const place = await collections.places.findOne({ _id: toObjectId(correction.placeId) || correction.placeId });
+        await createNotification({
+          userId: correction.requesterId,
+          actorId: req.authUser.id,
+          kind: 'place_update',
+          title: decision === 'accepted' ? 'Your place correction was accepted' : 'Update on your place correction',
+          body: decision === 'accepted'
+            ? `Thank you for keeping ${place?.name || 'this listing'} accurate. ${reason}`
+            : reason,
+          targetPath: place?.slug ? `/places/${place.slug}` : '/contributions',
+          relatedId: `correction-decision:${corrId}`,
+          emailPrefKey: 'email_place_updates',
+          emailCtaLabel: decision === 'accepted' ? 'View place' : 'View contributions',
+        });
+      }
       return res.json({ status: decision });
     }
 
@@ -3083,6 +3330,20 @@ app.post('/api/rpc/:name', async (req, res) => {
       entityId: suggestion._id.toHexString(),
       reason,
       createdAt: reviewedAt,
+    });
+    const acceptedPlace = placeId ? await collections.places.findOne({ _id: toObjectId(placeId) || placeId }) : null;
+    await createNotification({
+      userId: suggestion.requesterId,
+      actorId: req.authUser.id,
+      kind: 'place_update',
+      title: decision === 'accepted' ? 'Your place submission is published' : 'Update on your place submission',
+      body: decision === 'accepted'
+        ? `${suggestion.candidateName} is now live on LENS.`
+        : reason,
+      targetPath: decision === 'accepted' && acceptedPlace?.slug ? `/places/${acceptedPlace.slug}` : '/contributions',
+      relatedId: `suggestion-decision:${suggestion._id.toHexString()}`,
+      emailPrefKey: 'email_place_updates',
+      emailCtaLabel: decision === 'accepted' ? 'View place' : 'View contributions',
     });
     return res.json({ status: decision, placeId, reviewId });
   }
@@ -3278,7 +3539,22 @@ app.post('/api/data/query', async (req, res) => {
           { $setOnInsert: { reviewId, userId: user.id, vote: 'like', createdAt: new Date() } },
           { upsert: true },
         );
-        if (result.upsertedCount) await syncReviewVoteCounts(reviewId);
+        if (result.upsertedCount) {
+          await syncReviewVoteCounts(reviewId);
+          if (review.authorId) {
+            const place = review.placeId ? await collections.places.findOne({ _id: toObjectId(review.placeId) || review.placeId }) : null;
+            await createNotification({
+              userId: review.authorId,
+              actorId: user.id,
+              kind: 'helpful_vote',
+              title: 'Someone found your review helpful',
+              body: 'A community member marked your experience as helpful.',
+              targetPath: place?.slug ? `/places/${place.slug}` : '/profile',
+              relatedId: `${reviewId}:${user.id}`,
+              prefKey: 'in_app_helpful_votes',
+            });
+          }
+        }
       } else if (table === 'collections') {
         const now = new Date();
         const result = await collections.collections.insertOne({
@@ -3308,11 +3584,26 @@ app.post('/api/data/query', async (req, res) => {
       } else if (table === 'profile_follows') {
         const followedId = String(payload.followed_id || '');
         if (!followedId || followedId === user.id) return res.status(400).json({ message: 'Cannot follow this profile.' });
-        await collections.profileFollows.updateOne(
+        const followResult = await collections.profileFollows.updateOne(
           { followerId: user.id, followedId },
           { $setOnInsert: { followerId: user.id, followedId, createdAt: new Date() } },
           { upsert: true },
         );
+        if (followResult.upsertedCount) {
+          const followerProfile = await collections.profiles.findOne({ _id: user.id });
+          const followerName = followerProfile?.displayName || 'A LENS member';
+          const followerPath = followerProfile?.handle ? `/profile/${followerProfile.handle}` : '/profile';
+          await createNotification({
+            userId: followedId,
+            actorId: user.id,
+            kind: 'new_follower',
+            title: 'A contributor followed you',
+            body: `${followerName} is following your public contributions.`,
+            targetPath: followerPath,
+            relatedId: user.id,
+            prefKey: 'in_app_follows',
+          });
+        }
       } else if (table === 'profiles') {
         await collections.profiles.updateOne({ _id: user.id }, { $set: profileUpdates(payload) }, { upsert: false });
       } else {
@@ -3360,9 +3651,11 @@ app.post('/api/data/query', async (req, res) => {
         await collections.collections.updateOne({ _id: toObjectId(filters.id) || filters.id, userId: user.id }, { $set: updates });
       } else if (table === 'notifications') {
         const notifFilter = { userId: user.id };
-        if (filters.id) notifFilter._id = filters.id;
+        if (filters.id) notifFilter._id = String(filters.id);
         if (filters['is:read_at'] === null) notifFilter.readAt = null;
-        await collections.notifications.updateMany(notifFilter, { $set: { readAt: payload.read_at || new Date() } });
+        const parsedReadAt = payload?.read_at ? new Date(String(payload.read_at)) : new Date();
+        const safeReadAt = Number.isNaN(parsedReadAt.getTime()) ? new Date() : parsedReadAt;
+        await collections.notifications.updateMany(notifFilter, { $set: { readAt: safeReadAt } });
       } else {
         return res.status(400).json({ message: `Update for ${table} is not available in the Mongo backend.` });
       }
@@ -3507,7 +3800,10 @@ app.post('/api/data/query', async (req, res) => {
       if (filters.id) filter._id = toObjectId(filters.id) || String(filters.id);
       if (filters.slug) filter.slug = String(filters.slug);
       const limit = Math.min(500, Math.max(1, Number(range?.end != null ? (range.end - (range.start || 0) + 1) : 200)));
-      const rows = await collections.places.find(filter).sort({ updatedAt: -1 }).limit(limit).toArray();
+      let rows = await collections.places.find(filter).sort({ updatedAt: -1 }).limit(limit).toArray();
+      if (!isStaff && isProduction && process.env.LENS_ALLOW_PREVIEW_SEED !== 'true') {
+        rows = rows.filter((place) => !isPreviewDataSource(place.dataSource));
+      }
       return res.json({ data: await Promise.all(rows.map(publicPlace)), error: null, count: rows.length });
     }
     if (table === 'profiles') {
@@ -3954,6 +4250,11 @@ app.post('/api/data/query', async (req, res) => {
     console.error('[LENS] Data query failed:', { table, operation, error: error?.message });
     res.status(500).json({ message: 'Database request failed.' });
   }
+});
+
+app.get('/api/user/notifications/unread-count', requireAuth, async (req, res) => {
+  const count = await collections.notifications.countDocuments({ userId: req.authUser.id, readAt: null });
+  res.json({ count });
 });
 
 app.use('/api/data', requireAuth, async (req, res) => {

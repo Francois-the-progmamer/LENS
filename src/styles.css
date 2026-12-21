@@ -969,3 +969,81 @@ h1 em, h2 em { font-family: inherit; font-style: italic; font-weight: 400; lette
   .auth-switch a { min-height: 44px; }
 }
 
+.nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  background: var(--navy);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.place-card-preview-flag {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 0 8px;
+  padding: 4px 8px;
+  color: #6b5020;
+  background: #f6efe1;
+  border: 1px solid #e6d6b8;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.password-checklist {
+  display: grid;
+  gap: 5px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  color: #6a7880;
+  font-size: 11px;
+}
+.password-checklist li { display: inline-flex; align-items: center; gap: 7px; }
+.password-checklist li.met { color: #2d6a54; font-weight: 600; }
+.password-checklist .check-dot {
+  width: 6px;
+  height: 6px;
+  margin: 0 3px;
+  border: 1px solid #9aa8b0;
+  background: transparent;
+}
+
+.field-inline-error {
+  display: block;
+  margin-top: 6px;
+  color: #a63d34;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.auth-status-banner {
+  margin: 14px 0;
+  padding: 12px 14px;
+  color: #5c461d;
+  background: #f7f1e3;
+  border-left: 3px solid #c39a4b;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.auth-callback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.form-error > svg, .auth-feedback > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+

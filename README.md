@@ -1,96 +1,196 @@
-# LENS
+# LENS — Place Discovery & Community Reviews
 
-LENS is an independent place-discovery and public-review platform, starting with Rwanda. It is built with React and Vite and runs against an Express + MongoDB API by default (with optional Firebase Google Sign-In and optional Supabase backend mode).
+LENS is a full-stack place-discovery and community-review application built with React, Vite, Express, MongoDB, and optional Supabase support.
 
-## Run locally
+## Quick Overview
 
-```sh
-bun install --frozen-lockfile   # or: npm install
-cp .env.example .env
-npm run build
-npm start
-```
+LENS supports two deployment modes:
 
-The API server defaults to port **`3000`** (`PORT` takes precedence over `API_PORT`, both defaulting to `3000`). Both Vite's `server.proxy` and `preview.proxy` read `API_PORT` (falling back to `PORT`, then `3000`, or an explicit `VITE_API_PROXY_TARGET`) and forward `/api` and `/uploads` to `http://127.0.0.1:<port>`.
+1. **Local MongoDB Development** — runs the Express API (`server/index.mjs`) + built React frontend backed by MongoDB (or the local development store when `MONGODB_URI` is unset).
+2. **Supabase-Backed Deployment** — serves the Vite SPA directly against Supabase Auth, PostgreSQL migrations (`supabase/migrations/`), Storage, and the `delete-account` Edge Function.
 
-To run Vite separately from the API during local development:
+## Additional Documentation
 
-```sh
-API_PORT=3001 npm run dev:api
-VITE_PORT=5173 API_PORT=3001 npx vite
-```
+- [Data Import & Verification Format](docs/DATA_IMPORT_AND_VERIFICATION.md)
+- [Backup, Restore & Upload Operations](docs/BACKUP_AND_RESTORE.md)
+- [Environment Template](.env.example)
 
-MongoDB-backed uploads are stored in `public/uploads`. Back up this directory alongside MongoDB; pending photos remain private and are only served via short-lived HMAC-signed URLs to their uploader or authorized moderators until approved.
+## Available `package.json` Scripts
 
-## Environment configuration & validation
+| Command | Purpose |
+|---------|---------|
+| `npm run dev` | Build frontend (`vite build`) and start Express API + static server (`server/index.mjs`) |
+| `npm run dev:api` | Start Express API server only (`node server/index.mjs`) |
+| `npm run dev:all` | Alias for `npm run dev` |
+| `npm run start` | Start production server (`node server/index.mjs`) |
+| `npm run build` | Production Vite build (`dist/`) |
+| `npm run preview` | Build and serve via `server/index.mjs` |
+| `npm run seed:mongo` | Seed MongoDB categories, staff accounts (requires strong unique passwords), and preview places outside prod |
+| `npm run seed:mongo:accounts` | Local-only helper to seed test member accounts (refuses to run in production) |
+| `npm run check:config` | Validate `.env.example` covers all env reads without secrets/placeholders |
+| `npm run test:staff` | Verify staff bootstrap fail-closed protections |
+| `npm run test:api` | Verify Express auth, CORS, validation, rate-limit, and upload security |
+| `npm run test:proxy` | Smoke-test Vite proxy forwarding to the configured API port |
+| `npm run test:data` | Verify preview data labeling and production data-source safeguards |
+| `npm run test:backup` | Verify backup, SHA-256 verification, tamper detection, restore ordering, and orphan detection |
+| `npm run test:notifications` | Verify all intended user notifications, preferences, deduplication, and no self-notifications |
+| `npm run test:db` | Run database schema/RLS checks via PGlite |
+| `npm run test:all` | Run all checks and automated test suites above |
 
-Copy `.env.example` to `.env` and fill only the variables you need. `.env.example` is grouped into:
+---
 
-1. **Required production settings**: `NODE_ENV`, `APP_URL`, `VITE_PUBLIC_SITE_URL`, `LENS_ALLOWED_ORIGINS`, `MONGODB_URI`, `MONGODB_DATABASE`, `REQUIRE_MONGODB`, `LENS_JWT_SECRET` (minimum 32 random characters).
-2. **Staff bootstrap settings** (used only by `npm run seed:mongo`): `LENS_ADMIN_EMAIL`, `LENS_ADMIN_PASSWORD`, `LENS_MODERATOR_EMAIL`, `LENS_MODERATOR_PASSWORD`, `LENS_ALLOW_STAFF_PASSWORD_RESET`.
-3. **Optional integrations**: SMTP email delivery (`SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`), Google Sign-In (`VITE_GOOGLE_OAUTH_ENABLED`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, or Firebase config via `firebase-applet-config.json`), and optional Supabase mode (`VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`).
-4. **Runtime, port & local development settings**: `PORT`, `API_PORT`, `API_HOST`, `VITE_PORT`, `VITE_API_PROXY_TARGET`, `VITE_MONGO_API_ENABLED`, `VITE_MONGO_API_URL`, `LENS_STRICT_FRAME`, `LOCAL_AUTO_VERIFY` (ignored in production), and `LENS_TEST_MEMBER_PASSWORD` (local-only).
+## Guide 1: Local MongoDB Development
 
-Validate `.env.example` and verify every environment variable read in the repo is documented (and contains no secrets or usable placeholder values):
+### Prerequisites
 
-```sh
-npm run check:config
-```
+- **Node.js** 20+ (tested on Node 22)
+- **npm** 10+ (or **Bun** 1.3+ for lockfile installs via `bun.lock`)
+- **MongoDB** 6+ running locally (`mongodb://127.0.0.1:27017`) — optional for quick local UI testing, required when `REQUIRE_MONGODB=true`
 
-To also validate an active production environment (fails closed if required variables are missing, weak, loopback, or placeholder values):
+### Exact Setup Steps
 
-```sh
-node scripts/check-config.mjs --production
-```
+1. **Install dependencies**
+   ```bash
+   bun install --frozen-lockfile
+   # or: npm install
+   ```
 
-## Safe staff account bootstrap
+2. **Create your `.env` from the validated template**
+   ```bash
+   cp .env.example .env
+   npm run check:config
+   ```
 
-There are **no default staff passwords** anywhere in this repository.
+3. **Configure required local environment values in `.env`**
+   ```env
+   NODE_ENV=development
+   APP_URL=http://127.0.0.1:3000
+   VITE_PUBLIC_SITE_URL=http://127.0.0.1:3000
+   LENS_ALLOWED_ORIGINS=http://127.0.0.1:3000,http://localhost:3000
+   MONGODB_URI=mongodb://127.0.0.1:27017
+   MONGODB_DATABASE=lens
+   REQUIRE_MONGODB=false
+   LENS_JWT_SECRET=<output of: openssl rand -hex 32>
+   PORT=3000
+   API_PORT=3000
+   LOCAL_AUTO_VERIFY=true
+   ```
+   Optional integrations:
+   - **SMTP email delivery**: `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`
+   - **Direct Google OAuth**: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `VITE_GOOGLE_OAUTH_ENABLED=true`
+   - **Staff seeding** (`npm run seed:mongo`): `LENS_ADMIN_EMAIL`, `LENS_ADMIN_PASSWORD`, `LENS_MODERATOR_EMAIL`, `LENS_MODERATOR_PASSWORD` (unique, >= 12 chars locally, >= 16 chars in production; no default passwords exist)
 
-- In **production** (`NODE_ENV=production`):
-  - The API server **never** auto-creates or resets staff accounts.
-  - Set `REQUIRE_MONGODB=true` (or `LENS_STRICT_PRODUCTION=true`) to fail closed on startup if `LENS_JWT_SECRET` is missing/weak or `MONGODB_URI` is missing/unreachable. Without those flags (e.g., an initial Cloud Run preview deploy before secrets are wired), the server boots immediately on `PORT` using an ephemeral in-memory JWT secret and local store so health checks succeed while still keeping staff auto-seeding disabled.
-  - `LOCAL_AUTO_VERIFY` is strictly ignored; email verification and email-address changes require SMTP delivery.
-  - `npm run seed:mongo` fails closed unless `MONGODB_URI` is a remote (non-loopback) URI and `LENS_ADMIN_PASSWORD` and `LENS_MODERATOR_PASSWORD` are both provided, unique, at least 16 characters, and do not match known default or predictable passwords.
-  - Re-running `npm run seed:mongo` **preserves existing staff passwords**. To deliberately rotate a staff password via the seed script, pass `LENS_ALLOW_STAFF_PASSWORD_RESET=true` explicitly for that single run and unset it immediately afterward.
-- In **local development**:
-  - Run `npm run seed:mongo` after setting strong, unique `LENS_ADMIN_PASSWORD` and `LENS_MODERATOR_PASSWORD` values (at least 12 characters) in `.env`.
-  - `npm run seed:mongo:accounts` refuses to run in production or against any non-loopback `MONGODB_URI`, and requires explicit strong passwords from the environment. An optional `member@lens.place` test account is created only when `LENS_TEST_MEMBER_PASSWORD` is explicitly set.
+4. **Seed MongoDB (when running against a real local MongoDB)**
+   ```bash
+   npm run seed:mongo
+   ```
+   Note: In production (`NODE_ENV=production`), sample `launch_seed` places are skipped unless `LENS_ALLOW_PREVIEW_SEED=true` is explicitly set.
 
-## Google sign-in & transactional email
+5. **Build and start the application**
+   ```bash
+   npm run dev
+   ```
+   To run the Express API and Vite dev server separately with hot proxy forwarding:
+   ```bash
+   # Terminal 1
+   API_PORT=3001 npm run dev:api
+   # Terminal 2
+   API_PORT=3001 VITE_PORT=5173 npx vite
+   ```
 
-- **Firebase Google Sign-In**: When `firebase-applet-config.json` is present, the server verifies Firebase ID tokens against Google's RS256 public certificates (`POST /api/auth/firebase`), enforces `email_verified === true`, and rejects `googleSub` mismatches on existing accounts.
-- **Direct Google OAuth 2.0 (optional)**: Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `APP_URL`, and register `<APP_URL>/auth/callback` in Google Cloud Console. State/nonce/PKCE cookies prevent CSRF and replay.
-- **Transactional SMTP email**: Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` to enable signup verification, password recovery, one-time reauthentication codes, and contact-form forwarding. All HTML email templates escape dynamic values and reject non-HTTP(S) links.
+### Common Local Failures
 
-## Validation, testing & CI
+- **`EADDRINUSE` on port 3000**: Another process is bound to `3000`. Set `PORT=3001` (or stop the existing process).
+- **Missing or weak `LENS_JWT_SECRET`**: Generate a unique 32+ character secret with `openssl rand -hex 32`.
+- **`Missing staff bootstrap credentials`**: `npm run seed:mongo` refuses default or empty passwords. Set unique `LENS_ADMIN_PASSWORD` and `LENS_MODERATOR_PASSWORD` values.
+- **Google sign-in or password reset disabled**: Expected until OAuth/SMTP environment variables are configured.
+- **Sample listings flagged “Unverified sample listing”**: Intentional! Seeded/preview listings always report `is_preview: true` and `verification_status: "unverified"`.
 
-This repository commits `bun.lock`. Run the full clean-install validation pipeline locally:
+### Local Smoke-Test Checklist
 
-```sh
-npm run check:config       # Validates .env.example completeness & secret safety
-npm run test:staff         # Verifies fail-closed staff bootstrap & no silent password resets
-npm run test:api           # Runs API flow & security regression tests in an isolated temp store
-npm run test:proxy         # Smoke-tests Vite proxy -> API server on separate ephemeral ports
-npm run test:db            # Runs PGlite database migration, RLS, and moderation checks
-npm run build              # Verifies production Vite build
-```
+- [ ] `GET http://127.0.0.1:3000/api/health` returns `200` with `{"status":"ok",...}` (no internal config leaked).
+- [ ] Run `npm run test:all` and confirm all suites pass.
+- [ ] Open `/explore`, verify places render and preview records show the **Unverified sample listing** label.
+- [ ] Register a new account at `/sign-up`, sign in at `/sign-in`, and sign out cleanly.
+- [ ] Open `/notifications`, mark a notification read, and confirm the header Inbox badge updates.
+- [ ] Restart the server and confirm data persists in MongoDB (or `.lens-data.json` when using the local store).
 
-`.github/workflows/ci.yml` executes clean dependency installation (`bun install --frozen-lockfile`), syntax checks, configuration validation, staff bootstrap tests, API security & flow tests, Vite proxy smoke test, database authorization checks, and the production build on every push and pull request.
+---
 
-## Connect Supabase (optional)
+## Guide 2: Supabase-Backed Deployment
 
-1. Install the [Supabase CLI](https://supabase.com/docs/guides/cli) and Docker, then run `supabase start` from the project directory.
-2. Apply migrations locally with `supabase db reset`.
-3. Set `VITE_MONGO_API_ENABLED=false`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_PUBLISHABLE_KEY` in `.env`. Never put a service-role key in `VITE_*` variables.
-4. To deploy account deletion, configure `LENS_ALLOWED_ORIGINS` as a comma-separated list of exact deployed origins (fails closed when unset) and run `supabase functions deploy delete-account`. The function verifies the user JWT with Supabase Auth before trusting `auth_time`, requires the exact `DELETE MY ACCOUNT` confirmation phrase, removes uploaded files recursively (with bounded depth), records a security event, and deletes the Auth account.
+### Prerequisites
 
-## Application and security boundaries
+- A **Supabase** project (PostgreSQL + Auth + Storage + Edge Functions)
+- **Node.js** 20+ and **Supabase CLI** (`supabase`)
+- **Static hosting** (or Node host) serving the built `dist/` bundle with SPA fallback routing to `index.html`
 
-- Strict CORS allowlisting rejects arbitrary origins with credentials. Cookie-authenticated state-changing `/api` requests enforce same-origin validation.
-- Rate limiting protects the API globally, with tighter limits on authentication, password recovery, verification, reauthentication, account deletion, and contact routes.
-- Public `/api/health` returns only `{ status: "ok", timestamp }`. Internal database, auth-mode, and email-provider status are never exposed there.
-- New accounts always receive the ordinary `registered_user` role. Staff cannot submit public reviews or place suggestions. Reviews enforce quality validation, integer ratings (1–5), and moderation before publication.
-- Public place endpoints only return `published` listings to non-staff callers. `user_roles` queries are restricted to the signed-in user's own roles or administrators.
-- Mongo-backed file uploads verify magic bytes, enforce per-bucket size limits, confine paths inside the upload directory, and protect pending media behind short-lived HMAC-signed URLs.
-- Account deletion detaches published reviews from the deleted identity, removes owned uploads and personal records, and records an audit event.
+### Exact Setup Steps
+
+1. **Install dependencies and validate config**
+   ```bash
+   bun install --frozen-lockfile
+   npm run check:config
+   npm run test:db
+   ```
+
+2. **Link your Supabase project and push all migrations**
+   ```bash
+   supabase link --project-ref <your-project-ref>
+   supabase db push
+   ```
+   Migrations in `supabase/migrations/` apply the full relational schema, Row-Level Security (RLS) policies, notification triggers, review lifecycle, community social graph, and administration RPCs.
+
+3. **Deploy the account-deletion Edge Function**
+   ```bash
+   supabase functions deploy delete-account
+   ```
+   `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are supplied automatically by the Supabase Edge runtime. Never expose the service-role key to the browser or any `VITE_*` variable.
+
+4. **Configure production frontend environment variables**
+   Set these at build time in your host or CI environment (never commit real values):
+   ```env
+   NODE_ENV=production
+   VITE_MONGO_API_ENABLED=false
+   VITE_SUPABASE_URL=https://<your-project-ref>.supabase.co
+   VITE_SUPABASE_PUBLISHABLE_KEY=<your-supabase-anon-or-publishable-key>
+   VITE_PUBLIC_SITE_URL=https://<your-production-domain>
+   ```
+
+5. **Configure Auth & Storage in Supabase Dashboard**
+   - **Authentication → URL Configuration**: Set Site URL to `https://<your-production-domain>` and add `https://<your-production-domain>/auth/callback` to Redirect URLs.
+   - **Authentication → Email Templates / SMTP**: Configure a production transactional SMTP provider (SPF/DKIM/DMARC verified) for signup verification and password recovery.
+   - **Authentication → Providers (optional)**: Enable Google OAuth and add your authorized redirect URI.
+   - **Storage**: Verify `place-media`, `review-media`, and `profile-photos` buckets and policies exist from migrations.
+
+6. **Build and deploy the SPA**
+   ```bash
+   npm run build
+   ```
+   Deploy `dist/` with fallback rewrites so routes like `/explore`, `/places/:slug`, `/sign-in`, `/auth/callback`, and `/notifications` resolve to `index.html`.
+
+### Common Supabase Deployment Failures
+
+- **App still calls `/api/...` instead of Supabase**: Ensure `VITE_MONGO_API_ENABLED=false` and both `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` were set *before* running `npm run build`.
+- **Auth callback redirects fail or show expired link**: Add exact `https://<your-production-domain>/auth/callback` to Supabase Auth Redirect URLs.
+- **Account deletion returns non-2xx**: Confirm `supabase functions deploy delete-account` succeeded and the user session is fresh.
+- **Empty `/explore` page in production**: Production builds intentionally never fall back to static `src/data.js` sample listings. Import verified real records per [docs/DATA_IMPORT_AND_VERIFICATION.md](docs/DATA_IMPORT_AND_VERIFICATION.md).
+
+### Supabase Smoke-Test Checklist
+
+- [ ] `npm run test:db` and `npm run build` succeed cleanly.
+- [ ] Sign up at `/sign-up`, receive verification email, confirm via `/auth/callback`, and sign in.
+- [ ] Confirm `/forgot-password` and `/reset-password` send and accept recovery links.
+- [ ] Submit a review and place suggestion; verify RLS blocks unauthorized edits and staff moderation queues work.
+- [ ] Trigger a reply/helpful-vote/follow and confirm notifications appear in `/notifications` with unread badge updates.
+- [ ] Verify account deletion removes personal data and detaches published reviews safely.
+
+---
+
+## Security & Production Safeguards
+
+- **Staff accounts fail closed**: No default administrator or moderator passwords exist. `server/seed.mjs` and `server/seed-accounts.mjs` enforce strong unique secrets and never silently reset existing staff passwords.
+- **CORS allowlist**: Credentialed requests require exact origins listed in `LENS_ALLOWED_ORIGINS` (no arbitrary origin reflection).
+- **Preview data isolation**: `is_preview` and `verification_status: "unverified"` are enforced server-side and client-side for all sample/seed records. Production skips sample seeding unless `LENS_ALLOW_PREVIEW_SEED=true`.
+- **Minimal `/api/health`**: Returns only `{ status, timestamp }`.
+- **Escaped email templates**: Verification, recovery, reauth codes, and notification emails HTML-escape dynamic inputs and validate URL schemes.

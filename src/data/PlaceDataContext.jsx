@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { categories as previewCategories, imageUrl, places as previewPlaces } from '../data';
+import { categories as previewCategories, imageUrl, isPreviewDataSource, places as previewPlaces } from '../data';
 import { supabase } from '../lib/supabase';
 
 const PlaceDataContext = createContext(null);
@@ -61,6 +61,7 @@ function toPlace(row) {
         return `${day}: ${item.opens_at?.slice(0, 5) || ''}–${item.closes_at?.slice(0, 5) || ''}${item.closes_next_day ? ' (+1)' : ''}`;
       }).join(' · '))
     : '';
+  const isPreviewRow = row.is_preview === true || isPreviewDataSource(row.data_source);
   return {
     id: row.id,
     slug: row.slug,
@@ -76,7 +77,7 @@ function toPlace(row) {
     imageAlt: placePhoto?.alt_text || row.name,
     imageIsRepresentative: !coverImageUrl,
     tags: row.features || [],
-    hours,
+    hours: isPreviewRow ? '' : hours,
     phone,
     website,
     latitude: address?.latitude ?? null,
@@ -87,12 +88,12 @@ function toPlace(row) {
     priceLevel: row.price_level ?? null,
     features: row.features || [],
     operatingStatus: row.operating_status || 'unknown',
-    verificationStatus: row.verification_status || 'unverified',
+    verificationStatus: isPreviewRow ? 'unverified' : (row.verification_status || 'unverified'),
     dataSource: row.data_source || 'unverified',
     dataSourceUrl: row.data_source_url || '',
     createdAt: row.created_at || null,
     updatedAt: row.updated_at || null,
-    isPreview: false,
+    isPreview: isPreviewRow,
   };
 }
 
@@ -101,8 +102,9 @@ export function placeImage(place, width = 900) {
 }
 
 export function PlaceDataProvider({ children }) {
-  const [places, setPlaces] = useState(supabase ? [] : previewPlaces.map((place) => ({ ...place, isPreview: true })));
-  const [categories, setCategories] = useState(supabase ? [] : previewCategories);
+  const allowStaticPreview = !supabase && !import.meta.env.PROD;
+  const [places, setPlaces] = useState(allowStaticPreview ? previewPlaces.map((place) => ({ ...place, verificationStatus: 'unverified', dataSource: 'preview', isPreview: true })) : []);
+  const [categories, setCategories] = useState(allowStaticPreview ? previewCategories : []);
   const [subcategories, setSubcategories] = useState([]);
   const [loading, setLoading] = useState(Boolean(supabase));
   const [error, setError] = useState('');
@@ -151,7 +153,18 @@ export function PlaceDataProvider({ children }) {
     return () => { active = false; };
   }, []);
 
-  const value = useMemo(() => ({ places, categories, subcategories, loading, error, isPreview: !supabase }), [places, categories, subcategories, loading, error]);
+  const value = useMemo(() => {
+    const hasPreviewPlaces = !supabase || places.some((place) => place.isPreview);
+    return {
+      places,
+      categories,
+      subcategories,
+      loading,
+      error,
+      isPreview: !supabase,
+      hasPreviewPlaces,
+    };
+  }, [places, categories, subcategories, loading, error]);
   return <PlaceDataContext.Provider value={value}>{children}</PlaceDataContext.Provider>;
 }
 

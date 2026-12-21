@@ -140,38 +140,44 @@ try {
     ['More places', 'community-centres', 'Rubavu Youth Centre', 'Youth training, events and local sports programs.', 'Gisenyi Centre Road', 'Rubavu', 'RW'],
   ];
 
-  for (const [rootName, subSlug, placeName, description, addressLine1, locality, countryCode] of launchPlaces) {
-    const root = await categories.findOne({ name: rootName });
-    const sub = await categories.findOne({ slug: subSlug });
-    const slug = placeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-    const existing = await db.collection('places').findOne({ slug });
-    if (existing) continue;
-    const placeId = new ObjectId();
-    await db.collection('places').insertOne({
-      _id: placeId,
-      slug,
-      name: placeName,
-      alternateNames: [],
-      categoryId: root._id.toHexString(),
-      subcategoryId: sub?._id.toHexString() || null,
-      description,
-      status: 'published',
-      verificationStatus: 'unverified',
-      dataSource: 'launch_seed',
-      features: [],
-      operatingStatus: 'unknown',
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    await db.collection('place_addresses').insertOne({
-      placeId: placeId.toHexString(),
-      addressLine1,
-      locality,
-      district: locality,
-      region: countryCode === 'RW' ? '' : '',
-      countryCode,
-      countryName: 'Rwanda',
-    });
+  const allowPreviewSeed = !isProduction || process.env.LENS_ALLOW_PREVIEW_SEED === 'true';
+  if (allowPreviewSeed) {
+    for (const [rootName, subSlug, placeName, description, addressLine1, locality, countryCode] of launchPlaces) {
+      const root = await categories.findOne({ name: rootName });
+      const sub = await categories.findOne({ slug: subSlug });
+      const slug = placeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      const existing = await db.collection('places').findOne({ slug });
+      if (existing) continue;
+      const placeId = new ObjectId();
+      await db.collection('places').insertOne({
+        _id: placeId,
+        slug,
+        name: placeName,
+        alternateNames: [],
+        categoryId: root._id.toHexString(),
+        subcategoryId: sub?._id.toHexString() || null,
+        description,
+        status: 'published',
+        verificationStatus: 'unverified',
+        dataSource: 'launch_seed',
+        features: [],
+        operatingStatus: 'unknown',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await db.collection('place_addresses').insertOne({
+        placeId: placeId.toHexString(),
+        addressLine1,
+        locality,
+        district: locality,
+        region: '',
+        countryCode,
+        countryName: 'Rwanda',
+      });
+    }
+    console.log('[LENS] Sample preview places seeded with verificationStatus=unverified and dataSource=launch_seed.');
+  } else {
+    console.log('[LENS] Skipped sample launchPlaces in production (set LENS_ALLOW_PREVIEW_SEED=true only for staging previews).');
   }
 
   await db.collection('place_addresses').updateMany(

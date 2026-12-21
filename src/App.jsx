@@ -31,10 +31,47 @@ const iconMap = { Utensils, BedDouble, HeartPulse, GraduationCap, ShoppingBag, C
 function Header() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [signOutError, setSignOutError] = useState('');
+  const [unreadCount, setUnreadCount] = useState(0);
   const { configured, user, profile, role } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   useEffect(() => setMenuOpen(false), [location.pathname]);
+  useEffect(() => {
+    if (!configured || !user) {
+      setUnreadCount(0);
+      return undefined;
+    }
+    let active = true;
+    const loadUnread = async () => {
+      try {
+        const isMongo = Boolean(window.location.origin) && import.meta.env.VITE_MONGO_API_ENABLED !== 'false' && !import.meta.env.VITE_SUPABASE_URL;
+        if (isMongo) {
+          const base = (import.meta.env.VITE_MONGO_API_URL || '/api').replace(/\/$/, '');
+          const response = await fetch(`${base}/user/notifications/unread-count`, { credentials: 'include' });
+          if (response.ok) {
+            const payload = await response.json();
+            if (active) setUnreadCount(Math.max(0, Number(payload?.count || 0)));
+            return;
+          }
+        }
+        const { data, error } = await supabase.from('notifications').select('id,read_at').eq('user_id', user.id).limit(50);
+        if (!error && active) {
+          setUnreadCount((data || []).filter((item) => !item.read_at).length);
+        }
+      } catch {
+        // Leave existing unread badge state unchanged on transient network failure.
+      }
+    };
+    void loadUnread();
+    const handleRefresh = () => { void loadUnread(); };
+    window.addEventListener('lens:notifications-updated', handleRefresh);
+    const interval = window.setInterval(handleRefresh, 60000);
+    return () => {
+      active = false;
+      window.removeEventListener('lens:notifications-updated', handleRefresh);
+      window.clearInterval(interval);
+    };
+  }, [configured, user?.id, location.pathname]);
   const signOut = async () => {
     setSignOutError('');
     try {
@@ -61,7 +98,11 @@ function Header() {
           {configured && user ? <div className="nav-account">
             {role === 'moderator' || role === 'administrator' ? <Link to={role === 'administrator' ? '/admin' : '/moderation'}>Operations</Link> : null}
             <Link to="/appeals">Appeals</Link>
-            <Link className="nav-notifications" to="/notifications" aria-label="Notifications"><Bell size={16} /><span>Inbox</span></Link>
+            <Link className="nav-notifications" to="/notifications" aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'}>
+              <Bell size={16} />
+              <span>Inbox</span>
+              {unreadCount > 0 && <b className="nav-badge" aria-hidden="true">{unreadCount > 99 ? '99+' : unreadCount}</b>}
+            </Link>
             <Link className="nav-signin" to="/settings"><span>{profile?.display_name || 'Account'}</span><ArrowUpRight size={15} /></Link>
             <button type="button" className="nav-signout" onClick={signOut}>Sign out</button>
           </div> : <Link className="nav-signin" to="/sign-in"><span>Sign in</span><ArrowUpRight size={15} /></Link>}
@@ -150,7 +191,7 @@ function SearchBox({ initialValue = '', onSearch, compact = false }) {
 
 function Home() {
   const navigate = useNavigate();
-  const { categories, places, isPreview, loading, error } = usePlaceData();
+  const { categories, places, isPreview, hasPreviewPlaces, loading, error } = usePlaceData();
   return (
     <Layout>
       <section className="home-hero">
@@ -194,7 +235,7 @@ function Home() {
           {error && <p className="form-error" role="alert">{error}</p>}
           {!loading && !error && !places.length && <p className="settings-note">No published places are available yet. Check back as the directory grows.</p>}
         </div>
-        <p className="sample-note"><span className="sample-dot" /> {isPreview ? 'Preview places · Development sample content, not live reviews' : 'Published places · Community reviews are shown on each place page'}</p>
+        <p className="sample-note"><span className="sample-dot" /> {(isPreview || hasPreviewPlaces) ? 'Preview sample listings · Unverified development data, not verified live reviews' : 'Published places · Community reviews are shown on each place page'}</p>
       </section>
 
       <PersonalDiscovery />
@@ -312,6 +353,7 @@ function PlaceCard({ place, variant = '', onSavedChange, savedNote, onSavedNoteC
         <div className="place-card-title"><div><h3><Link to={`/places/${place.slug || place.id}`}>{place.name}</Link></h3><p><MapPin size={13} />{place.location}</p></div>
           <button className={`save-button ${saved ? 'saved' : ''}`} aria-label={saved ? `Remove ${place.name} from saved places` : `Save ${place.name}`} aria-pressed={saved} onClick={save}><Bookmark size={18} fill={saved ? 'currentColor' : 'none'} /></button>
         </div>
+        {place.isPreview && <p className="place-card-preview-flag">Unverified sample listing</p>}
         {place.reviewCount > 0 && place.averageRating !== null && <p className="place-card-rating"><span aria-label={`${place.averageRating.toFixed(1)} out of 5`}>★ {place.averageRating.toFixed(1)}</span> · {place.reviewCount} public {place.reviewCount === 1 ? 'review' : 'reviews'}</p>}
         {place.searchMatch && <p className="place-card-search-match"><b>Matched in a published community {place.searchMatch.type}</b><span>“{place.searchMatch.excerpt}”</span></p>}
         {saveError && <p className="inline-feedback" role="alert">{saveError}</p>}
@@ -519,7 +561,7 @@ function Explore() {
     {loading ? <p className="search-loading" role="status">Searching published places…</p> : shownResults.length > 0 && <div className="results-grid">{shownResults.map((place) => <PlaceCard key={place.id} place={place} />)}</div>}
     {!loading && !totalCount && <div className="empty-state"><div className="empty-icon"><Search size={24} /></div><h2>No places found just yet.</h2><p>Try a different search or add the place you’re looking for.</p><button className="button button-dark" onClick={clearFilters}>Show all places <ArrowRight size={16} /></button><Link className="text-link" to={`/suggest-place?continue=review${query.trim() ? `&q=${encodeURIComponent(query.trim())}` : ''}`}>Add this place and review it <ArrowRight size={14} /></Link></div>}
     {!loading && pageCount > 1 && <nav className="pagination" aria-label="Search result pages"><button type="button" className="button button-light" onClick={() => setPage((current) => Math.max(0, current - 1))} disabled={page === 0}><ChevronLeft size={15} /> Previous</button><span>Page {page + 1} of {pageCount}</span><button type="button" className="button button-light" onClick={() => setPage((current) => Math.min(pageCount - 1, current + 1))} disabled={page >= pageCount - 1}>Next <ChevronRight size={15} /></button></nav>}
-    {isPreview && <div className="data-notice"><Sparkles size={16} /><p><b>A note on this preview.</b> These are development sample places to demonstrate LENS, not live directory data. Ratings, verified details, advanced filters and map pins appear only when supported by connected platform data.</p></div>}
+    {(isPreview || shownResults.some((item) => item.isPreview)) && <div className="data-notice"><Sparkles size={16} /><p><b>A note on preview listings.</b> Records labeled “Unverified sample listing” come from development seed data and are not independently verified live directory entries. Confirm practical details directly before visiting.</p></div>}
   </div></Layout>;
 }
 
@@ -609,11 +651,11 @@ function PlaceDetails() {
     {saveError && <p className="form-error" role="alert">{saveError}</p>}
     {shareError && <p className="form-error" role="alert">{shareError}</p>}{shareMessage && <p className="auth-feedback" role="status">{shareMessage}</p>}
     {ratingError && <p className="form-error" role="alert">{ratingError}</p>}
-    <div className="detail-image">{showPhoto ? <img src={photo} alt={place.imageAlt} onError={() => setPhotoUnavailable(true)} /> : <div className="place-photo-placeholder" role="img" aria-label={`${place.name}: place photo unavailable`}><MapPin size={28} /><span>Photo not available</span></div>}{(isPreview || place.imageIsRepresentative) && showPhoto && <span className="image-caption">Representative photograph · Not verified at this location</span>}</div>
+    <div className="detail-image">{showPhoto ? <img src={photo} alt={place.imageAlt} onError={() => setPhotoUnavailable(true)} /> : <div className="place-photo-placeholder" role="img" aria-label={`${place.name}: place photo unavailable`}><MapPin size={28} /><span>Photo not available</span></div>}{(isPreview || place.isPreview || place.imageIsRepresentative) && showPhoto && <span className="image-caption">{place.isPreview ? 'Sample preview listing · Not independently verified' : 'Representative photograph · Not verified at this location'}</span>}</div>
     <div className="detail-columns"><section className="detail-about"><p className="eyebrow">A closer look</p><h2>A place with<br /><em>its own story.</em></h2><p className="detail-description">{place.description}</p><div className="tag-row">{place.tags.map((tag) => <span key={tag}>{tag}</span>)}</div>
       {ratingSummary?.review_count > 0 && <section className="rating-breakdown" aria-label="Public review rating distribution"><h3>Community rating breakdown</h3>{[5, 4, 3, 2, 1].map((rating) => { const count = Number(ratingSummary[`rating_${rating}_count`] || 0); const total = Number(ratingSummary.review_count); return <div className="rating-breakdown-row" key={rating}><span>{rating} {rating === 1 ? 'star' : 'stars'}</span><div role="progressbar" aria-label={`${rating} ${rating === 1 ? 'star' : 'stars'} reviews`} aria-valuemin="0" aria-valuemax={total} aria-valuenow={count}><i style={{ width: `${total ? count / total * 100 : 0}%` }} /></div><b>{count}</b></div>; })}<p>Based on published community reviews only. Ratings describe contributing members’ experiences; they do not represent a guarantee.</p>{criterionSummaries.length > 0 && <div className="criterion-averages"><h4>Experience criteria</h4>{criterionSummaries.map((criterion) => <div className="criterion-average" key={criterion.criterion_id}><span>{criterion.label}</span><b>★ {Number(criterion.average_rating).toFixed(1)}</b><small>{criterion.review_count} {criterion.review_count === 1 ? 'review' : 'reviews'}</small></div>)}</div>}</section>}
       <ReviewFeed placeId={place.id} placeSlug={place.slug} />
-    </section><aside className="detail-info"><p className="eyebrow">Plan your visit</p><div className="info-row"><Clock3 size={17} /><div><b>Hours</b><span>{place.hours || 'Hours not provided'}</span></div></div><div className="info-row"><MapPin size={17} /><div><b>Address</b><span>{place.address || 'Address not provided'}</span></div></div>{place.phone && <div className="info-row"><Phone size={17} /><div><b>Phone</b><a href={`tel:${place.phone.replace(/\s/g, '')}`}>{place.phone}</a></div></div>}{place.website && <div className="info-row"><Globe2 size={17} /><div><b>Website</b><a href={place.website} target="_blank" rel="noreferrer">Visit website <ArrowUpRight size={13} /></a></div></div>}{!isPreview && <div className="info-row"><ShieldCheck size={17} /><div><b>Listing information</b><span>{place.verificationStatus === 'verified' ? 'Verified' : place.verificationStatus === 'community_listed' ? 'Community listed' : place.verificationStatus === 'disputed' ? 'Under review' : 'Not independently verified'}</span></div></div>}{place.dataSourceUrl && <div className="info-row"><Globe2 size={17} /><div><b>Data source</b><a href={place.dataSourceUrl} target="_blank" rel="noreferrer">View source <ArrowUpRight size={13} /></a></div></div>}{directionsQuery ? <a className="map-placeholder" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(directionsQuery)}`} target="_blank" rel="noreferrer">    <MapIcon size={19} /><span>Open directions</span><ArrowUpRight size={15} />    </a> : <div className="map-placeholder"><MapIcon size={19} /><span>Location is not provided</span></div>}{!isPreview && <Link className="correction-link" to={`/places/${place.slug || place.id}/correct`}>Suggest a factual correction <ArrowRight size={14} /></Link>}{isPreview && <p className="detail-disclaimer">Details are development samples. Please confirm directly with the place before visiting.</p>}</aside></div>
+    </section><aside className="detail-info"><p className="eyebrow">Plan your visit</p><div className="info-row"><Clock3 size={17} /><div><b>Hours</b><span>{place.hours || 'Hours not provided'}</span></div></div><div className="info-row"><MapPin size={17} /><div><b>Address</b><span>{place.address || 'Address not provided'}</span></div></div>{place.phone && <div className="info-row"><Phone size={17} /><div><b>Phone</b><a href={`tel:${place.phone.replace(/\s/g, '')}`}>{place.phone}</a></div></div>}{place.website && <div className="info-row"><Globe2 size={17} /><div><b>Website</b><a href={place.website} target="_blank" rel="noreferrer">Visit website <ArrowUpRight size={13} /></a></div></div>}{!isPreview && <div className="info-row"><ShieldCheck size={17} /><div><b>Listing information</b><span>{place.isPreview ? 'Unverified sample listing' : place.verificationStatus === 'verified' ? 'Verified' : place.verificationStatus === 'community_listed' ? 'Community listed' : place.verificationStatus === 'disputed' ? 'Under review' : 'Not independently verified'}</span></div></div>}{place.dataSourceUrl && <div className="info-row"><Globe2 size={17} /><div><b>Data source</b><a href={place.dataSourceUrl} target="_blank" rel="noreferrer">View source <ArrowUpRight size={13} /></a></div></div>}{directionsQuery ? <a className="map-placeholder" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(directionsQuery)}`} target="_blank" rel="noreferrer">    <MapIcon size={19} /><span>Open directions</span><ArrowUpRight size={15} />    </a> : <div className="map-placeholder"><MapIcon size={19} /><span>Location is not provided</span></div>}{!isPreview && <Link className="correction-link" to={`/places/${place.slug || place.id}/correct`}>Suggest a factual correction <ArrowRight size={14} /></Link>}{(isPreview || place.isPreview) && <p className="detail-disclaimer">Details are unverified sample entries. Please confirm directly with the place before visiting.</p>}</aside></div>
     {relatedPlaces.length > 0 && <section className="related-places" aria-labelledby="related-places-heading"><div className="section-heading"><div><p className="eyebrow">Keep exploring</p><h2 id="related-places-heading">{relatedPlaces.some((item) => item.category === place.category) ? 'Similar places to explore.' : 'More places to discover.'}</h2></div><Link className="text-link" to="/explore">Explore all places <ArrowRight size={15} /></Link></div><div className="results-grid">{relatedPlaces.map((relatedPlace) => <PlaceCard key={relatedPlace.id} place={relatedPlace} />)}</div></section>}
   </div></Layout>;
 }
