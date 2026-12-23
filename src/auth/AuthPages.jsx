@@ -551,7 +551,7 @@ export function ForgotPassword() {
     setError('');
     setMessage('');
     if (!emailDeliveryEnabled) {
-      setError('Automated password recovery email is not configured on this server yet. Contact hello@lens.place or sign in with Google if your account uses it.');
+      setError('Automated password recovery email is not configured on this server yet. Contact hellolens.place@gmail.com or sign in with Google if your account uses it.');
       return;
     }
     const cleanEmail = email.trim().toLowerCase();
@@ -577,7 +577,7 @@ export function ForgotPassword() {
     <AuthLayout>
       <p className="eyebrow">Account recovery</p>
       <h1>Reset your password.</h1>
-      <p>{emailDeliveryEnabled ? 'We’ll send a secure recovery link if an account matches your email.' : 'Automated recovery emails are currently unavailable on this environment. You can still sign in with Google or contact hello@lens.place for assistance.'}</p>
+      <p>{emailDeliveryEnabled ? 'We’ll send a secure recovery link if an account matches your email.' : 'Automated recovery emails are currently unavailable on this environment. You can still sign in with Google or contact hellolens.place@gmail.com for assistance.'}</p>
       {!configured ? <BackendNotice /> : (
         <>
           {!emailDeliveryEnabled && (

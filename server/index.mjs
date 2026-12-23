@@ -1118,7 +1118,7 @@ app.post('/api/contact', contactLimiter, async (req, res) => {
   let forwarded = false;
   if (isEmailConfigured()) {
     try {
-      const destination = safeTopic === 'safety' ? 'safety@lens.place' : 'hello@lens.place';
+      const destination = 'hellolens.place@gmail.com';
       await sendMail({
         to: destination,
         subject: stripHeaderNewlines(`[LENS Contact · ${safeTopic}] Message from ${name}`),
