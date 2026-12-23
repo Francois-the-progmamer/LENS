@@ -4264,6 +4264,7 @@ app.use('/api/data', requireAuth, async (req, res) => {
   res.status(404).json({ message: 'Use the Mongo data query endpoint.' });
 });
 
+const uploadDir = path.join('/tmp', 'lens-uploads');
 const storage = multer({
   dest: uploadDir,
   limits: { fileSize: 15 * 1024 * 1024 },
