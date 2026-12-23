@@ -1694,6 +1694,17 @@ app.post('/api/account/delete', strictAuthLimiter, requireAuth, async (req, res)
   await collections.uploads.deleteMany({ userId });
   await collections.reviewMedia.deleteMany({ uploadedBy: userId });
   await collections.suggestionMedia.deleteMany({ uploadedBy: userId });
+  await collections.submissions.deleteMany({ requesterId: userId });
+await collections.correctionRequests.deleteMany({ requesterId: userId });
+await collections.places.updateMany(
+  { createdBy: userId },
+  { $set: { createdBy: null } },
+);
+
+await collections.moderationActions.updateMany(
+  { subjectUserId: userId },
+  { $set: { subjectUserId: null } },
+);
   await collections.profiles.deleteOne({ _id: userId });
   await collections.profileLocations.deleteMany({ userId });
   await collections.profileFollows.deleteMany({ $or: [{ followerId: userId }, { followedId: userId }] });
