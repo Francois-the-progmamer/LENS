@@ -83,7 +83,7 @@ const r2Client = new S3Client({
 const r2Bucket = process.env.LENS_R2_BUCKET || 'lens-media';
 let firebaseProjectId = '';
 try {
-  const rawFirebaseConfig = await readFile(path.resolve(__dirname, '../firebase-applet-config.json'), 'utf8');
+  const rawFirebaseConfig = await readFile(path.resolve(import.meta.dirname, '../firebase-applet-config.json'), 'utf8');
   const parsedFirebaseConfig = JSON.parse(rawFirebaseConfig);
   firebaseProjectId = String(parsedFirebaseConfig?.projectId || '').trim();
 } catch {
@@ -294,7 +294,7 @@ if (candidateMongoUri) {
     if (requireMongo) throw error;
     const persistPath = (!isProduction && process.env.LENS_DATA_PATH)
       ? path.resolve(process.env.LENS_DATA_PATH)
-      : path.resolve(__dirname, '../.lens-data.json');
+      : path.resolve(import.meta.dirname, '../.lens-data.json');
     console.warn(`[LENS] MongoDB unavailable (${error.message}) — using persistent local store.`);
     db = createMockDb({ persistPath });
     usingMockDb = true;
@@ -305,7 +305,7 @@ if (candidateMongoUri) {
   }
   const persistPath = (!isProduction && process.env.LENS_DATA_PATH)
     ? path.resolve(process.env.LENS_DATA_PATH)
-    : path.resolve(__dirname, '../.lens-data.json');
+    : path.resolve(import.meta.dirname, '../.lens-data.json');
   console.warn('[LENS] MONGODB_URI not configured — using local store (set MONGODB_URI and REQUIRE_MONGODB=true for persistent production storage).');
   db = createMockDb({ persistPath });
   usingMockDb = true;
@@ -4494,8 +4494,8 @@ app.delete('/api/user/saved/:placeId', requireAuth, async (req, res) => {
 
 app.use('/api', (_req, res) => res.status(404).json({ message: 'API endpoint not found.' }));
 
-const distDir = path.resolve(__dirname, '../dist');
-const publicAssetsDir = path.resolve(__dirname, '../public/assets');
+const distDir = path.resolve(import.meta.dirname, '../dist');
+const publicAssetsDir = path.resolve(import.meta.dirname, '../public/assets');
 
 app.get('/favicon.ico', (_req, res) => {
   res.sendFile(path.join(publicAssetsDir, 'favicon.ico'));
