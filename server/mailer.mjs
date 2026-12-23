@@ -1,57 +1,41 @@
-import nodemailer from 'nodemailer';
 import { escapeHtml, sanitizeExternalUrl, stripHeaderNewlines } from './config.mjs';
-
-let cachedTransport = null;
-let cachedKey = '';
 
 export function isEmailConfigured() {
   return Boolean(
-    process.env.SMTP_HOST?.trim()
-    && process.env.SMTP_USER?.trim()
-    && process.env.SMTP_PASS?.trim(),
+    process.env.LENS_EMAIL_WEB_APP_URL?.trim()
+    && process.env.LENS_EMAIL_SECRET?.trim(),
   );
-}
-
-function getTransport() {
-  const host = process.env.SMTP_HOST?.trim() || '';
-  const port = Number(process.env.SMTP_PORT || 587);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid SMTP_PORT value "${process.env.SMTP_PORT}".`);
-  }
-  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
-  const user = process.env.SMTP_USER?.trim() || '';
-  const pass = process.env.SMTP_PASS?.trim() || '';
-  const key = `${host}:${port}:${secure}:${user}`;
-
-  if (!cachedTransport || cachedKey !== key) {
-    cachedTransport = nodemailer.createTransport({
-      host,
-      port,
-      secure,
-      auth: { user, pass },
-    });
-    cachedKey = key;
-  }
-  return cachedTransport;
 }
 
 export async function sendMail({ to, subject, text, html }) {
   if (!isEmailConfigured()) {
-    const err = new Error('SMTP email delivery is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.');
+    const err = new Error('Google Apps Script email delivery is not configured.');
     err.code = 'email_not_configured';
     throw err;
   }
-  const from = process.env.SMTP_FROM?.trim() || `LENS <${process.env.SMTP_USER.trim()}>`;
-  const transport = getTransport();
-  return transport.sendMail({
-    from: stripHeaderNewlines(from),
-    to: stripHeaderNewlines(to),
-    subject: stripHeaderNewlines(subject),
-    text,
-    html,
-  });
-}
 
+  const response = await fetch(process.env.LENS_EMAIL_WEB_APP_URL.trim(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      secret: process.env.LENS_EMAIL_SECRET,
+      to: stripHeaderNewlines(to),
+      subject: stripHeaderNewlines(subject),
+      text,
+      html,
+    }),
+  });
+
+  const result = await response.json();
+
+  if (!response.ok || result.success !== true) {
+    throw new Error(result.message || 'Google Apps Script email delivery failed.');
+  }
+
+  return result;
+}
 export function verificationEmailTemplate({ displayName, verifyUrl }) {
   const cleanName = String(displayName || '').trim().slice(0, 80);
   const greetingText = cleanName ? `Hi ${cleanName},` : 'Hello,';

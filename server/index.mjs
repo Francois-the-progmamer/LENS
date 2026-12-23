@@ -8,6 +8,7 @@ import cookieParser from 'cookie-parser';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -70,19 +71,16 @@ function resolveRuntimeJwtSecret() {
 const jwtSecret = resolveRuntimeJwtSecret();
 
 const allowedOrigins = new Set((process.env.LENS_ALLOWED_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean));
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-let uploadDir = (!isProduction && process.env.LENS_UPLOAD_DIR)
-  ? path.resolve(process.env.LENS_UPLOAD_DIR)
-  : path.resolve(__dirname, '../public/uploads');
-try {
-  await mkdir(uploadDir, { recursive: true });
-} catch (error) {
-  if (strictProduction || (error?.code !== 'EROFS' && error?.code !== 'EACCES')) throw error;
-  uploadDir = path.join(os.tmpdir(), 'lens-uploads');
-  console.warn(`[LENS] Upload directory is not writable (${error.code}) — using temporary directory ${uploadDir}.`);
-  await mkdir(uploadDir, { recursive: true });
-}
+const r2Client = new S3Client({
+  region: 'auto',
+  endpoint: process.env.LENS_R2_ENDPOINT,
+  credentials: {
+    accessKeyId: process.env.LENS_R2_ACCESS_KEY_ID,
+    secretAccessKey: process.env.LENS_R2_SECRET_ACCESS_KEY,
+  },
+});
 
+const r2Bucket = process.env.LENS_R2_BUCKET || 'lens-media';
 let firebaseProjectId = '';
 try {
   const rawFirebaseConfig = await readFile(path.resolve(__dirname, '../firebase-applet-config.json'), 'utf8');
@@ -1683,6 +1681,11 @@ app.post('/api/account/delete', strictAuthLimiter, requireAuth, async (req, res)
   });
   const userUploads = await collections.uploads.find({ userId }).toArray();
   for (const upload of userUploads) {
+    await r2Client.send(new DeleteObjectCommand({
+      Bucket: r2Bucket,
+      Key: upload.fileName,
+    }));
+
     const safePath = path.resolve(uploadDir, path.basename(String(upload.fileName || '')));
     if (safePath.startsWith(uploadDir + path.sep)) {
       await removeStoredFile(safePath);
@@ -4294,7 +4297,12 @@ app.post('/api/uploads/:bucket/remove', requireAuth, async (req, res) => {
     if (!targetPath.startsWith(uploadDir + path.sep)) {
       return res.status(403).json({ message: 'Invalid upload file reference.' });
     }
-    await removeStoredFile(targetPath);
+    await r2Client.send(new DeleteObjectCommand({
+  Bucket: r2Bucket,
+  Key: upload.fileName,
+}));
+
+await removeStoredFile(targetPath);
     await Promise.all([
       collections.suggestionMedia.deleteOne({ objectPath, uploadedBy: req.authUser.id, status: 'pending' }),
       collections.reviewMedia.deleteOne({ objectPath, uploadedBy: req.authUser.id, status: 'pending' }),
@@ -4335,13 +4343,18 @@ app.post('/api/uploads/:bucket', requireAuth, (req, res, next) => {
   const extension = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' }[req.file.mimetype];
   const fileName = `${randomUUID()}${extension}`;
   const objectPath = `/uploads/${fileName}`;
-  const target = path.resolve(uploadDir, fileName);
-  if (!target.startsWith(uploadDir + path.sep)) {
+  try {
+    await r2Client.send(new PutObjectCommand({
+      Bucket: r2Bucket,
+      Key: fileName,
+      Body: contents,
+      ContentType: req.file.mimetype,
+    }));
+  } catch (error) {
     await removeStoredFile(req.file.path);
-    return res.status(403).json({ message: 'Invalid upload destination.' });
+    throw error;
   }
   try {
-    await writeFile(target, contents);
     await unlink(req.file.path);
     await collections.uploads.insertOne({
       _id: objectPath,
@@ -4354,7 +4367,14 @@ app.post('/api/uploads/:bucket', requireAuth, (req, res, next) => {
     });
   } catch (error) {
     await removeStoredFile(req.file.path);
-    await removeStoredFile(target);
+    try {
+      await r2Client.send(new DeleteObjectCommand({
+        Bucket: r2Bucket,
+        Key: fileName,
+      }));
+    } catch (cleanupError) {
+      console.error('[LENS] Failed to clean up R2 upload:', cleanupError);
+    }
     throw error;
   }
   res.status(201).json({ path: objectPath, url: objectPath });
@@ -4421,12 +4441,23 @@ app.get('/uploads/:fileName', async (req, res) => {
       return res.status(403).end();
     }
   }
-  const resolved = path.resolve(uploadDir, path.basename(upload.fileName));
-  if (!resolved.startsWith(uploadDir + path.sep)) return res.status(403).end();
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Content-Disposition', 'inline');
-  res.type(upload.mimeType);
-  return res.sendFile(resolved);
+  try {
+    const result = await r2Client.send(new GetObjectCommand({
+      Bucket: r2Bucket,
+      Key: upload.fileName,
+    }));
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+    res.type(upload.mimeType);
+
+    if (!result.Body) return res.status(404).end();
+
+    return result.Body.pipe(res);
+  } catch (error) {
+    console.error('[LENS] R2 image retrieval failed:', error);
+    return res.status(502).json({ message: 'Unable to retrieve image.' });
+  }
 });
 
 app.get('/api/user/profile', requireAuth, async (req, res) => {

@@ -23,6 +23,7 @@
     "test:all": "npm run check:config && npm run test:staff && npm run test:api && npm run test:proxy && npm run test:data && npm run test:backup && npm run test:notifications && npm run test:db"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1195.0",
     "@supabase/supabase-js": "^2.120.1",
     "bcryptjs": "^3.0.3",
     "compression": "^1.8.2",
