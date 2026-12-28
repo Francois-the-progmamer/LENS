@@ -1895,7 +1895,7 @@ app.post('/api/place-submissions', requireAuth, async (req, res) => {
   res.status(201).json({ id: result.insertedId.toHexString() });
 });
 
-app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator'), async (req, res) => {
+app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator', 'moderator'), async (req, res) => {
   const payload = req.body?.place || {};
   const name = String(payload.name || '').trim().slice(0, 160);
   const description = String(payload.description || '').trim().slice(0, 5000);
@@ -1976,7 +1976,7 @@ app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator')
   res.status(201).json({ id: placeId, slug, status: 'published' });
 });
 
-app.delete('/api/admin/places/:id/photos/:photoId', requireAuth, requireRole('staff', 'administrator'), async (req, res) => {
+app.delete('/api/admin/places/:id/photos/:photoId', requireAuth, requireRole('administrator'), async (req, res) => {
   const placeObjectId = toObjectId(req.params.id);
   const place = placeObjectId ? await collections.places.findOne({ _id: placeObjectId }) : null;
   if (!place) return res.status(404).json({ message: 'Place not found.' });
@@ -2005,7 +2005,7 @@ app.delete('/api/admin/places/:id/photos/:photoId', requireAuth, requireRole('st
   res.json({ removed: true });
 });
 
-app.post('/api/staff/places/:id/photos', requireAuth, requireRole('staff', 'administrator'), async (req, res) => {
+app.post('/api/staff/places/:id/photos', requireAuth, requireRole('administrator'), async (req, res) => {
   const placeObjectId = toObjectId(req.params.id);
   const place = placeObjectId ? await collections.places.findOne({ _id: placeObjectId }) : null;
   if (!place) return res.status(404).json({ message: 'Place not found.' });

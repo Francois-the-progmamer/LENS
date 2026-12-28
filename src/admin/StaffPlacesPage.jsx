@@ -42,7 +42,7 @@ export default function StaffPlacesPage() {
   }, [placeId]);
 
   const removePhoto = async (photoId) => {
-    if (!['staff', 'administrator'].includes(role) || !placeId || !window.confirm('Remove this photo from the place?')) return;
+    if (role !== 'administrator' || !placeId || !window.confirm('Remove this photo from the place?')) return;
     setBusy(true); setError(''); setMessage('');
     try { await request(`/admin/places/${placeId}/photos/${encodeURIComponent(photoId)}`, { method: 'DELETE' }); const refreshed = await request(`/places/${placeId}`); setSelectedPlace(refreshed); setMessage('Photo removed.'); window.dispatchEvent(new Event('lens:places-updated')); }
     catch (requestError) { setError(requestError.message); }
@@ -88,7 +88,7 @@ export default function StaffPlacesPage() {
   return <section className="page-shell admin-page">
     <p className="eyebrow">LENS operations</p>
     <h1>Place management</h1>
-    <p className="settings-note">Create and publish place listings. Staff accounts cannot create, edit, submit or publish community reviews.</p>
+    <p className="settings-note">Administrators and moderators can create and publish place listings. Only the general public can submit community reviews.</p>
     {message && <p className="auth-status-banner" role="status"><CheckCircle2 size={17} /> {message}</p>}
     {error && <p className="form-error" role="alert">{error}</p>}
     <form className="category-create-form" onSubmit={createPlace}>
@@ -105,14 +105,14 @@ export default function StaffPlacesPage() {
       <label className="form-section"><span className="field-label">Features (comma-separated)</span><input value={form.features} onChange={(e) => update('features', e.target.value)} placeholder="e.g. wheelchair access, parking, Wi-Fi" /></label>
       <button className="button button-dark" disabled={busy}>{busy ? 'Publishing…' : 'Publish place immediately'} <Plus size={15} /></button>
     </form>
-    <form className="category-create-form" onSubmit={uploadPhoto}>
+    {role === 'administrator' && <form className="category-create-form" onSubmit={uploadPhoto}>
       <h2><ImagePlus size={18} /> Add or replace a place photo</h2>
       <label className="form-section"><span className="field-label">Published place</span><select required value={placeId} onChange={(e) => { setPlaceId(e.target.value); }}><option value="">Choose a published place</option>{places.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-      <p className="settings-note">Publishing a new cover photo automatically makes it the primary image for this place. Staff and administrator accounts can remove existing photos.</p>
+      <p className="settings-note">Only administrators can add, replace or remove photos on published places.</p>
       {selectedPlace?.photos?.length > 0 && <div className="review-photos">{selectedPlace.photos.map((item) => <article key={item.object_path}><img src={item.object_path} alt={item.alt_text || selectedPlace.name} loading="lazy" />{item.is_cover && <b>Cover</b>}{['staff', 'administrator'].includes(role) && <button type="button" className="text-link" disabled={busy} onClick={() => void removePhoto(item.id || item.object_path)}>Remove photo</button>}</article>)}</div>}
       <label className="form-section"><span className="field-label">Photo</span><input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => setPhoto(e.target.files?.[0] || null)} /></label>
       <label className="form-section"><span className="field-label">Photo description</span><input required minLength={4} maxLength={240} value={altText} onChange={(e) => setAltText(e.target.value)} placeholder="Describe what the photo shows" /></label>
       <button className="button button-dark" disabled={busy || !photo}>{busy ? 'Uploading…' : 'Publish cover photo'} <ImagePlus size={15} /></button>
-    </form>
+        </form>}
   </section>;
 }
