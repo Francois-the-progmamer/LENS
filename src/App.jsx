@@ -97,7 +97,8 @@ function Header() {
           <NavLink to="/suggest-place">Add a place</NavLink>
           <NavLink to="/saved">Saved places</NavLink>
           {configured && user ? <div className="nav-account">
-            {role === 'administrator' || role === 'moderator' ? <Link to={role === 'administrator' ? '/admin' : '/moderation'}>Operations</Link> : role === 'staff' ? <Link to="/staff">Place management</Link> : null}
+            {(role === 'administrator' || role === 'moderator') && <Link to={role === 'administrator' ? '/admin' : '/moderation'}>Operations</Link>}
+            {(role === 'administrator' || role === 'staff') && <Link to="/staff">Place management</Link>}
             <Link to="/appeals">Appeals</Link>
             <Link className="nav-notifications" to="/notifications" aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'}>
               <Bell size={16} />
