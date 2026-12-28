@@ -42,7 +42,7 @@ export default function StaffPlacesPage() {
   }, [placeId]);
 
   const removePhoto = async (photoId) => {
-    if (role !== 'administrator' || !placeId || !window.confirm('Remove this photo from the place?')) return;
+    if (!['staff', 'administrator'].includes(role) || !placeId || !window.confirm('Remove this photo from the place?')) return;
     setBusy(true); setError(''); setMessage('');
     try { await request(`/admin/places/${placeId}/photos/${encodeURIComponent(photoId)}`, { method: 'DELETE' }); const refreshed = await request(`/places/${placeId}`); setSelectedPlace(refreshed); setMessage('Photo removed.'); window.dispatchEvent(new Event('lens:places-updated')); }
     catch (requestError) { setError(requestError.message); }
@@ -108,8 +108,8 @@ export default function StaffPlacesPage() {
     <form className="category-create-form" onSubmit={uploadPhoto}>
       <h2><ImagePlus size={18} /> Add or replace a place photo</h2>
       <label className="form-section"><span className="field-label">Published place</span><select required value={placeId} onChange={(e) => { setPlaceId(e.target.value); }}><option value="">Choose a published place</option>{places.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-      <p className="settings-note">Publishing a new cover photo automatically makes it the primary image for this place. Administrator accounts can also remove existing photos.</p>
-      {selectedPlace?.photos?.length > 0 && <div className="review-photos">{selectedPlace.photos.map((item) => <article key={item.object_path}><img src={item.object_path} alt={item.alt_text || selectedPlace.name} loading="lazy" />{item.is_cover && <b>Cover</b>}{role === 'administrator' && <button type="button" className="text-link" disabled={busy} onClick={() => void removePhoto(item.id || item.object_path)}>Remove photo</button>}</article>)}</div>}
+      <p className="settings-note">Publishing a new cover photo automatically makes it the primary image for this place. Staff and administrator accounts can remove existing photos.</p>
+      {selectedPlace?.photos?.length > 0 && <div className="review-photos">{selectedPlace.photos.map((item) => <article key={item.object_path}><img src={item.object_path} alt={item.alt_text || selectedPlace.name} loading="lazy" />{item.is_cover && <b>Cover</b>}{['staff', 'administrator'].includes(role) && <button type="button" className="text-link" disabled={busy} onClick={() => void removePhoto(item.id || item.object_path)}>Remove photo</button>}</article>)}</div>}
       <label className="form-section"><span className="field-label">Photo</span><input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => setPhoto(e.target.files?.[0] || null)} /></label>
       <label className="form-section"><span className="field-label">Photo description</span><input required minLength={4} maxLength={240} value={altText} onChange={(e) => setAltText(e.target.value)} placeholder="Describe what the photo shows" /></label>
       <button className="button button-dark" disabled={busy || !photo}>{busy ? 'Uploading…' : 'Publish cover photo'} <ImagePlus size={15} /></button>

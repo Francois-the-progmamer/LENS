@@ -1976,7 +1976,7 @@ app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator')
   res.status(201).json({ id: placeId, slug, status: 'published' });
 });
 
-app.delete('/api/admin/places/:id/photos/:photoId', requireAuth, requireRole('administrator'), async (req, res) => {
+app.delete('/api/admin/places/:id/photos/:photoId', requireAuth, requireRole('staff', 'administrator'), async (req, res) => {
   const placeObjectId = toObjectId(req.params.id);
   const place = placeObjectId ? await collections.places.findOne({ _id: placeObjectId }) : null;
   if (!place) return res.status(404).json({ message: 'Place not found.' });
