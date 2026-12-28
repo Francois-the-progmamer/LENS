@@ -28,6 +28,8 @@ export default function StaffPlacesPage() {
   const [form, setForm] = useState({ name: '', description: '', category_id: '', address_line1: '', locality: '', district: '', region: '', website_url: '', phone: '', email: '', price_level: '', operating_status: 'unknown', features: '', latitude: '', longitude: '' });
   const [photo, setPhoto] = useState(null);
   const [altText, setAltText] = useState('');
+  const [initialPhoto, setInitialPhoto] = useState(null);
+const [initialPhotoAltText, setInitialPhotoAltText] = useState('');
   const [selectedPlace, setSelectedPlace] = useState(null);
 
   useEffect(() => {
@@ -52,19 +54,89 @@ export default function StaffPlacesPage() {
   const update = (key, value) => setForm((current) => ({ ...current, [key]: value, ...(key === 'region' && !RWANDA_DISTRICTS_BY_PROVINCE[value]?.includes(current.district) ? { district: '' } : {}) }));
 
   const createPlace = async (event) => {
-    event.preventDefault();
-    setBusy(true); setError(''); setMessage('');
-    try {
-      const placePayload = { ...form, features: form.features.split(',').map((item) => item.trim()).filter(Boolean) };
-      const result = await request('/staff/places', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ place: placePayload }) });
-      setPlaceId(result.id);
-      setPlaces((current) => [{ id: result.id, name: form.name, slug: result.slug }, ...current]);
-      setMessage(`${form.name} is now published.`);
-      window.dispatchEvent(new Event('lens:places-updated'));
-      setForm({ name: '', description: '', category_id: '', address_line1: '', locality: '', district: '', region: '', website_url: '', phone: '', email: '', price_level: '', operating_status: 'unknown', features: '', latitude: '', longitude: '' });
-    } catch (requestError) { setError(requestError.message); }
-    finally { setBusy(false); }
-  };
+  event.preventDefault();
+  setBusy(true); setError(''); setMessage('');
+  let uploadedPath = '';
+
+  try {
+    let initialPhotoData = null;
+
+    if (initialPhoto) {
+      if (initialPhotoAltText.trim().length < 4) {
+        throw new Error('Add a photo description of at least 4 characters.');
+      }
+
+      const { data: { session } = {} } = await supabase.auth.getSession();
+      const body = new FormData();
+      body.append('file', await optimizePlaceImage(initialPhoto));
+
+      const uploadResponse = await fetch(`${apiBase}/uploads/place-media`, {
+        method: 'POST',
+        body,
+        credentials: 'include',
+        headers: session?.access_token
+          ? { Authorization: `Bearer ${session.access_token}` }
+          : {},
+      });
+
+      const uploaded = await uploadResponse.json().catch(() => ({}));
+      if (!uploadResponse.ok) {
+        throw new Error(uploaded.message || 'Initial photo upload failed.');
+      }
+
+      uploadedPath = uploaded.path;
+      initialPhotoData = {
+        object_path: uploaded.path,
+        alt_text: initialPhotoAltText.trim(),
+      };
+    }
+
+    const placePayload = {
+      ...form,
+      features: form.features.split(',').map((item) => item.trim()).filter(Boolean),
+      ...(initialPhotoData ? { initial_photo: initialPhotoData } : {}),
+    };
+
+    const result = await request('/staff/places', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ place: placePayload }),
+    });
+
+    setPlaceId(result.id);
+    setPlaces((current) => [
+      { id: result.id, name: form.name, slug: result.slug },
+      ...current,
+    ]);
+    setMessage(`${form.name} is now published.`);
+    window.dispatchEvent(new Event('lens:places-updated'));
+
+    setForm({
+      name: '', description: '', category_id: '', address_line1: '',
+      locality: '', district: '', region: '', website_url: '',
+      phone: '', email: '', price_level: '', operating_status: 'unknown',
+      features: '', latitude: '', longitude: '',
+    });
+    setInitialPhoto(null);
+    setInitialPhotoAltText('');
+    event.target.reset();
+  } catch (requestError) {
+    if (uploadedPath) {
+      try {
+        await request('/uploads/place-media/remove', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: [uploadedPath] }),
+        });
+      } catch (cleanupError) {
+        console.error('Could not clean up the unused initial photo:', cleanupError);
+      }
+    }
+    setError(requestError.message);
+  } finally {
+    setBusy(false);
+  }
+};
 
   const uploadPhoto = async (event) => {
     event.preventDefault();
@@ -102,8 +174,39 @@ export default function StaffPlacesPage() {
       <div className="form-grid"><label className="form-section"><span className="field-label">Latitude (optional)</span><input type="number" step="any" min="-90" max="90" value={form.latitude} onChange={(e) => update('latitude', e.target.value)} /></label><label className="form-section"><span className="field-label">Longitude (optional)</span><input type="number" step="any" min="-180" max="180" value={form.longitude} onChange={(e) => update('longitude', e.target.value)} /></label></div>
       <label className="form-section"><span className="field-label">Website (optional)</span><input type="url" value={form.website_url} onChange={(e) => update('website_url', e.target.value)} /></label>
       <div className="form-grid"><label className="form-section"><span className="field-label">Price level</span><select value={form.price_level} onChange={(e) => update('price_level', e.target.value)}><option value="">Not specified</option><option value="1">Budget</option><option value="2">Moderate</option><option value="3">Expensive</option><option value="4">Premium</option></select></label><label className="form-section"><span className="field-label">Operating status</span><select value={form.operating_status} onChange={(e) => update('operating_status', e.target.value)}><option value="unknown">Unknown</option><option value="open">Open</option><option value="temporarily_closed">Temporarily closed</option><option value="permanently_closed">Permanently closed</option></select></label></div>
-      <label className="form-section"><span className="field-label">Features (comma-separated)</span><input value={form.features} onChange={(e) => update('features', e.target.value)} placeholder="e.g. wheelchair access, parking, Wi-Fi" /></label>
-      <button className="button button-dark" disabled={busy}>{busy ? 'Publishing…' : 'Publish place immediately'} <Plus size={15} /></button>
+      <label className="form-section">
+  <span className="field-label">Features (comma-separated)</span>
+  <input
+    value={form.features}
+    onChange={(e) => update('features', e.target.value)}
+    placeholder="e.g. wheelchair access, parking, Wi-Fi"
+  />
+</label>
+
+<label className="form-section">
+  <span className="field-label">Initial place photo (optional)</span>
+  <input
+    type="file"
+    accept="image/jpeg,image/png,image/webp"
+    onChange={(e) => setInitialPhoto(e.target.files?.[0] || null)}
+  />
+</label>
+
+<label className="form-section">
+  <span className="field-label">Photo description</span>
+  <input
+    type="text"
+    minLength={4}
+    maxLength={240}
+    value={initialPhotoAltText}
+    onChange={(e) => setInitialPhotoAltText(e.target.value)}
+    placeholder="Describe the photo (required if a photo is selected)"
+  />
+</label>
+
+<button className="button button-dark" disabled={busy}>
+  {busy ? 'Publishing…' : 'Publish place immediately'} <Plus size={15} />
+</button>
     </form>
     {role === 'administrator' && <form className="category-create-form" onSubmit={uploadPhoto}>
       <h2><ImagePlus size={18} /> Add or replace a place photo</h2>

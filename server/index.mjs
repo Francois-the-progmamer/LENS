@@ -1922,11 +1922,41 @@ app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator',
     name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
   });
   if (duplicate) return res.status(409).json({ message: 'A published place with this name already exists. Check the directory before adding it.' });
+
+
+  let initialPhoto = null;
+
+  if (payload.initial_photo !== undefined && payload.initial_photo !== null) {
+    const objectPath = String(payload.initial_photo.object_path || '');
+    const altText = String(payload.initial_photo.alt_text || '').trim().slice(0, 240);
+
+    if (!objectPath.startsWith('/uploads/') || objectPath.includes('..')) {
+      return res.status(400).json({ message: 'Invalid initial photo upload.' });
+    }
+
+    if (altText.length < 4) {
+      return res.status(400).json({ message: 'Add a photo description of at least 4 characters.' });
+    }
+
+    const upload = await collections.uploads.findOne({
+      _id: objectPath,
+      userId: req.authUser.id,
+      bucket: 'place-media',
+    });
+
+    if (!upload) {
+      return res.status(400).json({ message: 'The initial photo upload could not be verified.' });
+    }
+
+    initialPhoto = { objectPath, altText, upload };
+  }
+
   const now = new Date();
   const placeObjectId = new ObjectId();
   const placeId = placeObjectId.toHexString();
   const slugBase = name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 120) || 'place';
   const slug = `${slugBase}-${placeId.slice(0, 8)}`;
+
   await collections.places.insertOne({
     _id: placeObjectId,
     slug,
@@ -1936,6 +1966,7 @@ app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator',
     subcategoryId: payload.subcategory_id || null,
     description,
     websiteUrl: websiteUrl || '',
+    coverImageUrl: initialPhoto?.objectPath || '',
     status: 'published',
     createdBy: req.authUser.id,
     publishedBy: req.authUser.id,
@@ -1947,6 +1978,7 @@ app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator',
     createdAt: now,
     updatedAt: now,
   });
+
   await collections.addresses.insertOne({
     placeId,
     addressLine1: String(payload.address_line1 || locality || district).trim().slice(0, 240),
@@ -1959,6 +1991,20 @@ app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator',
     latitude: Number.isFinite(Number(payload.latitude)) && payload.latitude !== '' ? Number(payload.latitude) : null,
     longitude: Number.isFinite(Number(payload.longitude)) && payload.longitude !== '' ? Number(payload.longitude) : null,
   });
+
+  if (initialPhoto) {
+    await collections.media.insertOne({
+      _id: randomUUID(),
+      placeId,
+      objectPath: initialPhoto.objectPath,
+      altText: initialPhoto.altText,
+      mimeType: initialPhoto.upload.mimeType,
+      status: 'published',
+      isCover: true,
+      createdBy: req.authUser.id,
+      createdAt: now,
+    });
+  }
   const publicContacts = [
     ...(phone ? [{ placeId, kind: 'phone', value: phone, isPublic: true }] : []),
     ...(email ? [{ placeId, kind: 'email', value: email, isPublic: true }] : []),
