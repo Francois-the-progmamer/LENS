@@ -11,6 +11,14 @@ const administrationMigration = await readFile(new URL('../supabase/migrations/2
 const communityPlaceReviewsSearchMigration = await readFile(new URL('../supabase/migrations/20261216150000_lens_community_place_reviews_search.sql', import.meta.url), 'utf8');
 const communityPlaceSubmissionMediaMigration = await readFile(new URL('../supabase/migrations/20261216160000_lens_community_place_submission_media.sql', import.meta.url), 'utf8');
 const reviewReactionsAndThreadsMigration = await readFile(new URL('../supabase/migrations/20261217100000_lens_review_reactions_and_threads.sql', import.meta.url), 'utf8');
+const staffPlaceManagerMigration = await readFile(
+  new URL('../supabase/migrations/20261228110000_lens_staff_place_manager_role.sql', import.meta.url),
+  'utf8',
+);
+const secureReviewVoteCountsMigration = await readFile(
+  new URL('../supabase/migrations/20261228130000_lens_secure_review_vote_counts.sql', import.meta.url),
+  'utf8',
+);
 const db = new PGlite({ extensions: { pg_trgm } });
 const userA = '10000000-0000-4000-8000-000000000001';
 const userB = '10000000-0000-4000-8000-000000000002';
@@ -90,6 +98,8 @@ try {
   await db.exec(communityPlaceReviewsSearchMigration);
   await db.exec(communityPlaceSubmissionMediaMigration);
   await db.exec(reviewReactionsAndThreadsMigration);
+  await db.exec(staffPlaceManagerMigration);
+  await db.exec(secureReviewVoteCountsMigration);
 
   await db.exec(`
     insert into auth.users (id, email, email_confirmed_at, raw_user_meta_data) values
@@ -986,6 +996,94 @@ try {
   );
   const grantedRole = await db.query("select role from public.user_roles where user_id = $1 and role = 'moderator'", [userB]);
   assert.equal(grantedRole.rowCount, 1, 'administrators can assign platform roles through the audited role function');
+  await db.query(
+    "select public.set_user_role_with_reason($1, $2, true, 'Assigning restricted place-management duties to a verified staff account.')",
+    [userA, 'staff'],
+  );
+  const grantedPlaceStaff = await db.query("select role from public.user_roles where user_id = $1 and role = 'staff'", [userA]);
+  assert.equal(grantedPlaceStaff.rowCount, 1, 'administrators can assign the separate place-management staff role');
+  // Place-management staff may react to published reviews, but cannot mutate review records.
+  await db.query(
+    "select public.set_user_role_with_reason($1, $2, true, 'Assigning place-management staff to validate permitted review reactions.')",
+    [extraVoters[0], 'staff'],
+  );
+  await db.exec('grant update, delete on public.reviews to authenticated;');
+  await setActor('authenticated', extraVoters[0]);
+  await expectDenied(
+    () => db.query('select * from private.review_vote_count_update_capabilities'),
+    'authenticated staff cannot inspect the private review-count authorization table',
+  );
+  await expectDenied(
+    () => db.query('select private.review_vote_count_update_authorized($1)', [reviewId]),
+    'authenticated staff cannot invoke the private review-count authorization helper',
+  );
+  const triggerFunctionPrivilege = await db.query(
+    "select has_function_privilege('authenticated', 'public.update_review_helpful_count()', 'EXECUTE') as allowed",
+  );
+  assert.equal(triggerFunctionPrivilege.rows[0].allowed, false, 'authenticated users cannot invoke the internal review-count trigger function');
+  await db.query("select public.set_review_vote($1, 'like')", [reviewId]);
+  const staffLike = await db.query('select public.get_review_vote($1) as vote', [reviewId]);
+  assert.equal(staffLike.rows[0].vote, 'like', 'place-management staff can like an existing published review');
+  await db.query("select public.set_review_vote($1, 'dislike')", [reviewId]);
+  const staffDislike = await db.query('select public.get_review_vote($1) as vote', [reviewId]);
+  assert.equal(staffDislike.rows[0].vote, 'dislike', 'place-management staff can change their reaction to dislike');
+  const staffReactionCounts = await db.query('select helpful_count, dislike_count from public.reviews where id = $1', [reviewId]);
+  assert.deepEqual(staffReactionCounts.rows[0], { helpful_count: 9, dislike_count: 1 }, 'staff reactions update only the public aggregate counts');
+  await expectDenied(
+    () => db.query("update public.reviews set title = 'Staff attempted review edit' where id = $1", [reviewId]),
+    'place-management staff cannot directly edit review content',
+  );
+  await expectDenied(
+    () => db.query('delete from public.reviews where id = $1', [reviewId]),
+    'place-management staff cannot directly delete reviews',
+  );
+
+  await setActor('authenticated', userB);
+  await db.query("select set_config('lens.system_review_update', 'on', false)");
+  await expectDenied(
+    () => db.query('update public.reviews set helpful_count = 999, dislike_count = 999 where id = $1', [reviewId]),
+    'a forged custom GUC cannot authorize review aggregate changes',
+  );
+  await db.query("select set_config('lens.system_review_update', 'off', false)");
+  const protectedReactionCounts = await db.query('select helpful_count, dislike_count from public.reviews where id = $1', [reviewId]);
+  assert.deepEqual(protectedReactionCounts.rows[0], { helpful_count: 9, dislike_count: 1 }, 'forged aggregate updates leave the reaction totals unchanged');
+  await db.exec('revoke update, delete on public.reviews from authenticated;');
+  await setActor('authenticated', administrator);
+  await db.query(
+    "select public.set_user_role_with_reason($1, $2, false, 'Removing the temporary staff reaction permission after regression validation.')",
+    [extraVoters[0], 'staff'],
+  );
+  await setActor('authenticated', userA);
+  await expectDenied(
+    () => db.query(
+      'select public.submit_review($1, $2, $3, 4::smallint, null::date, $4::jsonb)',
+      [secondPlaceId, 'Staff review attempt', 'A sufficiently detailed review attempt by a place-management staff member.', '{}'],
+    ),
+    'place-management staff cannot submit reviews',
+  );
+
+  await expectDenied(
+    () => db.query(
+      'select public.edit_review($1, $2, $3, 4::smallint, null::date, $4::jsonb)',
+      [reviewId, 'Staff edit attempt', 'An attempted review edit by a place-management staff member.', '{}'],
+    ),
+    'place-management staff cannot edit their own reviews',
+  );
+
+  await expectDenied(
+    () => db.query('select public.delete_own_review($1)', [reviewId]),
+    'place-management staff cannot delete their own reviews',
+  );
+
+  await setActor('authenticated', administrator);
+  await db.query(
+    "select public.set_user_role_with_reason($1, $2, false, 'Removing the temporary place-management staff assignment after permission validation.')",
+    [userA, 'staff'],
+  );
+  await db.query(
+    "select public.set_user_role_with_reason($1, $2, false, 'Removing the temporary staff reaction permission after regression validation.')",
+    [extraVoters[0], 'staff'],
+  );
   await expectDenied(
     () => db.query(
       "select public.set_user_role_with_reason($1, $2, true, 'Attempt to assign an unsupported business role.')",
