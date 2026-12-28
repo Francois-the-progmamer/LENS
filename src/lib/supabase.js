@@ -544,7 +544,7 @@ export function authErrorMessage(error) {
     return 'Google sign-in is currently unavailable on this server.';
   }
   if (code === 'email_not_configured') {
-    return error?.message || 'SMTP email delivery is not configured on this server yet.';
+    return error?.message || 'Email delivery is not configured on this server yet. Contact LENS support if the problem continues.';
   }
   return error?.message || 'The request could not be completed. Please try again.';
 }

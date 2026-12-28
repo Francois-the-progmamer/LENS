@@ -11,6 +11,7 @@ import multer from 'multer';
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -440,6 +441,7 @@ async function roleForUser(userId) {
   const values = roles.map((item) => item.role);
   if (values.includes('administrator')) return 'administrator';
   if (values.includes('moderator')) return 'moderator';
+  if (values.includes('staff')) return 'staff';
   if (values.includes('registered_user')) return 'registered_user';
   return null;
 }
@@ -581,6 +583,7 @@ async function publicPlace(place) {
     opening_hours: openingHours,
     opening_hours_verified_at: isPreview ? null : (place.openingHoursVerifiedAt || null),
     photos: photos.map((item) => ({
+      id: item._id?.toString?.() || String(item._id),
       object_path: item.objectPath,
       alt_text: item.altText,
       source_url: item.sourceUrl,
@@ -995,9 +998,10 @@ async function seedMinimumData() {
             addressLine1: item.addressLine1,
             locality: item.locality,
             district: item.district,
-            region: 'Kigali',
+            region: 'Kigali City',
             countryCode: item.countryCode,
             countryName: 'Rwanda',
+            timeZone: 'Africa/Kigali',
             latitude: item.latitude,
             longitude: item.longitude,
           },
@@ -1139,7 +1143,7 @@ app.get('/api/community', async (_req, res) => {
     collections.reviews.find({ status: 'published' }).toArray(),
     collections.collections.find({ isPublic: true }).sort({ createdAt: -1 }).limit(12).toArray(),
   ]);
-  const staffRoles = await collections.roles.find({ role: { $in: ['administrator', 'moderator'] } }).toArray();
+  const staffRoles = await collections.roles.find({ role: { $in: ['staff', 'administrator', 'moderator'] } }).toArray();
   const staffIds = new Set(staffRoles.map((row) => row.userId));
   const reviewCounts = new Map();
   for (const review of publishedReviews) {
@@ -1476,7 +1480,7 @@ app.post('/api/auth/resend-verification', strictAuthLimiter, async (req, res) =>
   if (!isEmailConfigured()) {
     return res.status(503).json({
       error: 'email_not_configured',
-      message: 'SMTP email delivery is not configured yet. Configure SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.',
+      message: 'Email delivery is not configured yet. Configure LENS_EMAIL_WEB_APP_URL and LENS_EMAIL_SECRET.',
     });
   }
   const user = await collections.users.findOne({ email });
@@ -1526,7 +1530,7 @@ app.post('/api/auth/password-reset', strictAuthLimiter, async (req, res) => {
   if (!isEmailConfigured()) {
     return res.status(503).json({
       error: 'email_not_configured',
-      message: 'SMTP email delivery is not configured yet. Configure SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.',
+      message: 'Email delivery is not configured yet. Configure LENS_EMAIL_WEB_APP_URL and LENS_EMAIL_SECRET.',
     });
   }
   const user = await collections.users.findOne({ email });
@@ -1574,7 +1578,7 @@ app.post('/api/auth/reauthenticate', strictAuthLimiter, requireAuth, async (req,
   if (!isEmailConfigured()) {
     return res.status(503).json({
       error: 'email_not_configured',
-      message: 'SMTP email delivery is required to send your one-time security code. Configure SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.',
+      message: 'Email delivery is required to send your one-time security code. Configure LENS_EMAIL_WEB_APP_URL and LENS_EMAIL_SECRET.',
     });
   }
   const user = await collections.users.findOne({ _id: req.authUser.id });
@@ -1681,10 +1685,7 @@ app.post('/api/account/delete', strictAuthLimiter, requireAuth, async (req, res)
   });
   const userUploads = await collections.uploads.find({ userId }).toArray();
   for (const upload of userUploads) {
-    await r2Client.send(new DeleteObjectCommand({
-      Bucket: r2Bucket,
-      Key: upload.fileName,
-    }));
+    await deleteStoredObject(upload.fileName);
 
     const safePath = path.resolve(uploadDir, path.basename(String(upload.fileName || '')));
     if (safePath.startsWith(uploadDir + path.sep)) {
@@ -1742,9 +1743,9 @@ app.get('/api/categories', async (_req, res) => {
 app.get('/api/places', async (req, res) => {
   const user = getUserFromRequest(req);
   const role = user ? await roleForUser(user.id) : null;
-  const isStaff = ['moderator', 'administrator'].includes(role);
+  const canViewNonPublic = ['moderator', 'administrator'].includes(role);
   const requestedStatus = String(req.query.status || 'published');
-  const status = isStaff && ['draft', 'published', 'suspended', 'archived'].includes(requestedStatus)
+  const status = canViewNonPublic && ['draft', 'published', 'suspended', 'archived'].includes(requestedStatus)
     ? requestedStatus
     : 'published';
   const limit = Math.min(200, Math.max(1, Number.isFinite(Number(req.query.limit)) ? Math.floor(Number(req.query.limit)) : 200));
@@ -1775,24 +1776,35 @@ app.post('/api/search', async (req, res) => {
   }
   let rows = await collections.places.find(filter).limit(500).toArray();
   if (query) {
-    const terms = query.toLowerCase();
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     const matched = [];
     for (const place of rows) {
-      const address = await collections.addresses.findOne({ placeId: place._id.toHexString() });
-      const placeText = `${place.name} ${place.description || ''} ${(place.alternateNames || []).join(' ')} ${place.features?.join(' ') || ''} ${address?.locality || ''} ${address?.district || ''}`.toLowerCase();
-      let matchedByContent = placeText.includes(terms);
-      if (!matchedByContent) {
-        const reviews = await collections.reviews.find({ placeId: place._id.toHexString(), status: 'published' }).toArray();
-        matchedByContent = reviews.some((review) => `${review.title} ${review.body}`.toLowerCase().includes(terms));
-        if (!matchedByContent) {
-          const comments = await collections.comments.find({ status: 'published' }).toArray();
-          matchedByContent = comments.some((comment) =>
-            `${comment.body}`.toLowerCase().includes(terms)
-            && reviews.some((review) => review._id === comment.reviewId),
-          );
-        }
-      }
-      if (matchedByContent) matched.push(place);
+      const placeId = place._id.toHexString();
+      const [address, categoryDoc, subcategoryDoc, contacts, openingHours, reviews] = await Promise.all([
+        collections.addresses.findOne({ placeId }),
+        place.categoryId ? collections.categories.findOne({ _id: toObjectId(place.categoryId) || place.categoryId }) : null,
+        place.subcategoryId ? collections.categories.findOne({ _id: toObjectId(place.subcategoryId) || place.subcategoryId }) : null,
+        collections.contacts.find({ placeId, isPublic: true }).toArray(),
+        collections.hours.find({ placeId }).toArray(),
+        collections.reviews.find({ placeId, status: 'published' }).toArray(),
+      ]);
+      const comments = reviews.length
+        ? await collections.comments.find({ status: 'published', reviewId: { $in: reviews.map((item) => item._id) } }).toArray()
+        : [];
+      const searchableValues = [
+        JSON.stringify(place), place.name, place.description, ...(place.alternateNames || []), ...(place.features || []),
+        place.operatingStatus, place.verificationStatus, place.priceLevel,
+        categoryDoc?.name, categoryDoc?.slug, subcategoryDoc?.name, subcategoryDoc?.slug,
+        address?.addressLine1, address?.addressLine2, address?.neighbourhood, address?.locality,
+        address?.district, address?.region, address?.countryCode, address?.countryName,
+        ...contacts.flatMap((item) => [item.kind, item.value]),
+        ...openingHours.flatMap((item) => [item.weekday, item.opensAt, item.closesAt, item.isClosed ? 'closed' : 'open', item.allDay ? 'all day' : '']),
+        ...reviews.flatMap((item) => [item.title, item.body]),
+        ...comments.map((item) => item.body),
+      ];
+      const searchableText = searchableValues.filter((value) => value !== null && value !== undefined).join(' ').toLowerCase();
+      // AND semantics: every query word must match some indexed place detail or published review text.
+      if (terms.every((term) => searchableText.includes(term))) matched.push(place);
     }
     rows = matched;
   }
@@ -1830,7 +1842,7 @@ app.get('/api/suggestions', async (req, res) => {
 
 app.post('/api/place-submissions', requireAuth, async (req, res) => {
   const role = await roleForUser(req.authUser.id);
-  if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public place contributions.' });
+  if (['staff', 'moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Platform staff must use the internal place-management workflow.' });
   const placeData = req.body.placeData || req.body.place_data || {};
   const reviewData = req.body.reviewData || req.body.review_data || null;
   const name = String(placeData.name || '').trim();
@@ -1853,6 +1865,7 @@ app.post('/api/place-submissions', requireAuth, async (req, res) => {
     region: placeData.region || null,
     countryCode,
     countryName: placeData.country_name || null,
+    timeZone: placeData.time_zone || (countryCode === 'RW' ? 'Africa/Kigali' : null),
     latitude: placeData.latitude ? Number(placeData.latitude) : null,
     longitude: placeData.longitude ? Number(placeData.longitude) : null,
     websiteUrl: placeData.website_url || null,
@@ -1882,9 +1895,157 @@ app.post('/api/place-submissions', requireAuth, async (req, res) => {
   res.status(201).json({ id: result.insertedId.toHexString() });
 });
 
+app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator'), async (req, res) => {
+  const payload = req.body?.place || {};
+  const name = String(payload.name || '').trim().slice(0, 160);
+  const description = String(payload.description || '').trim().slice(0, 5000);
+  const categoryId = String(payload.category_id || '').trim();
+  const locality = String(payload.locality || '').trim().slice(0, 120);
+  const district = String(payload.district || '').trim().slice(0, 120);
+  const region = String(payload.region || '').trim().slice(0, 120);
+  const countryCode = String(payload.country_code || 'RW').trim().toUpperCase();
+  const websiteUrl = sanitizeExternalUrl(payload.website_url || '');
+  const phone = String(payload.phone || '').trim().slice(0, 100);
+  const email = String(payload.email || '').trim().slice(0, 254);
+  const priceLevel = payload.price_level === '' || payload.price_level == null ? null : Number(payload.price_level);
+  const operatingStatus = ['open', 'temporarily_closed', 'permanently_closed', 'unknown'].includes(payload.operating_status) ? payload.operating_status : 'unknown';
+  if (name.length < 2) return res.status(400).json({ message: 'Enter a place name with at least 2 characters.' });
+  if (!locality && !district) return res.status(400).json({ message: 'Enter at least a locality or district.' });
+  if (!/^[A-Z]{2}$/.test(countryCode)) return res.status(400).json({ message: 'Enter a valid two-letter country code.' });
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Enter a valid public email address.' });
+  if (priceLevel !== null && (!Number.isInteger(priceLevel) || priceLevel < 1 || priceLevel > 4)) return res.status(400).json({ message: 'Choose a valid price level.' });
+  if (categoryId && !await collections.categories.findOne({ _id: toObjectId(categoryId) || categoryId, isActive: true })) {
+    return res.status(400).json({ message: 'Choose an active place category.' });
+  }
+  const duplicate = await collections.places.findOne({
+    status: 'published',
+    name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+  });
+  if (duplicate) return res.status(409).json({ message: 'A published place with this name already exists. Check the directory before adding it.' });
+  const now = new Date();
+  const placeObjectId = new ObjectId();
+  const placeId = placeObjectId.toHexString();
+  const slugBase = name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 120) || 'place';
+  const slug = `${slugBase}-${placeId.slice(0, 8)}`;
+  await collections.places.insertOne({
+    _id: placeObjectId,
+    slug,
+    name,
+    alternateNames: Array.isArray(payload.alternate_names) ? payload.alternate_names.map((item) => String(item).trim().slice(0, 120)).filter(Boolean).slice(0, 20) : [],
+    categoryId: categoryId || null,
+    subcategoryId: payload.subcategory_id || null,
+    description,
+    websiteUrl: websiteUrl || '',
+    status: 'published',
+    createdBy: req.authUser.id,
+    publishedBy: req.authUser.id,
+    verificationStatus: 'unverified',
+    dataSource: 'staff_created',
+    features: Array.isArray(payload.features) ? payload.features.map((item) => String(item).trim().slice(0, 80)).filter(Boolean).slice(0, 40) : [],
+    priceLevel,
+    operatingStatus,
+    createdAt: now,
+    updatedAt: now,
+  });
+  await collections.addresses.insertOne({
+    placeId,
+    addressLine1: String(payload.address_line1 || locality || district).trim().slice(0, 240),
+    locality,
+    district,
+    region,
+    countryCode,
+    countryName: String(payload.country_name || (countryCode === 'RW' ? 'Rwanda' : '')).trim().slice(0, 100),
+    timeZone: String(payload.time_zone || (countryCode === 'RW' ? 'Africa/Kigali' : '')).trim() || null,
+    latitude: Number.isFinite(Number(payload.latitude)) && payload.latitude !== '' ? Number(payload.latitude) : null,
+    longitude: Number.isFinite(Number(payload.longitude)) && payload.longitude !== '' ? Number(payload.longitude) : null,
+  });
+  const publicContacts = [
+    ...(phone ? [{ placeId, kind: 'phone', value: phone, isPublic: true }] : []),
+    ...(email ? [{ placeId, kind: 'email', value: email, isPublic: true }] : []),
+    ...(websiteUrl ? [{ placeId, kind: 'website', value: websiteUrl, isPublic: true }] : []),
+  ];
+  if (publicContacts.length) await collections.contacts.insertMany(publicContacts);
+  await collections.audit.insertOne({
+    actorId: req.authUser.id,
+    action: 'staff_place_created_and_published',
+    entityType: 'places',
+    entityId: placeId,
+    reason: 'Created through staff place-management workflow',
+    createdAt: now,
+  });
+  res.status(201).json({ id: placeId, slug, status: 'published' });
+});
+
+app.delete('/api/admin/places/:id/photos/:photoId', requireAuth, requireRole('administrator'), async (req, res) => {
+  const placeObjectId = toObjectId(req.params.id);
+  const place = placeObjectId ? await collections.places.findOne({ _id: placeObjectId }) : null;
+  if (!place) return res.status(404).json({ message: 'Place not found.' });
+  const photo = await collections.media.findOne({ _id: req.params.photoId, placeId: place._id.toHexString() });
+  if (!photo) return res.status(404).json({ message: 'Place photo not found.' });
+  const stillReferenced = await collections.media.countDocuments({ objectPath: photo.objectPath, _id: { $ne: photo._id } });
+  if (!stillReferenced && typeof photo.objectPath === 'string' && photo.objectPath.startsWith('/uploads/')) {
+    const upload = await collections.uploads.findOne({ _id: photo.objectPath });
+    if (upload?.fileName) {
+      try {
+        await deleteStoredObject(upload.fileName);
+      } catch (error) {
+        console.error('[LENS] Could not remove place photo from object storage:', error?.message);
+        return res.status(502).json({ message: 'The photo could not be removed from storage. The listing was left unchanged.' });
+      }
+      await collections.uploads.deleteOne({ _id: photo.objectPath });
+    }
+  }
+  await collections.media.deleteOne({ _id: photo._id });
+  if (photo.isCover) {
+    const nextPhoto = await collections.media.find({ placeId: place._id.toHexString(), status: 'published' }).sort({ createdAt: -1 }).limit(1).toArray();
+    if (nextPhoto[0]) await collections.media.updateOne({ _id: nextPhoto[0]._id }, { $set: { isCover: true } });
+    await collections.places.updateOne({ _id: place._id }, { $set: { coverImageUrl: nextPhoto[0]?.objectPath || '', updatedAt: new Date() } });
+  }
+  await collections.audit.insertOne({ actorId: req.authUser.id, action: 'admin_place_photo_removed', entityType: 'places', entityId: place._id.toHexString(), reason: 'Removed place photo through administration', createdAt: new Date() });
+  res.json({ removed: true });
+});
+
+app.post('/api/staff/places/:id/photos', requireAuth, requireRole('staff', 'administrator'), async (req, res) => {
+  const placeObjectId = toObjectId(req.params.id);
+  const place = placeObjectId ? await collections.places.findOne({ _id: placeObjectId }) : null;
+  if (!place) return res.status(404).json({ message: 'Place not found.' });
+  const objectPath = String(req.body?.object_path || '');
+  const upload = objectPath.startsWith('/uploads/')
+    ? await collections.uploads.findOne({ _id: objectPath, userId: req.authUser.id, bucket: 'place-media' })
+    : null;
+  if (!upload) return res.status(400).json({ message: 'Upload a place photo before attaching it.' });
+  const altText = String(req.body?.alt_text || '').trim().slice(0, 240);
+  if (altText.length < 4) return res.status(400).json({ message: 'Add a short, descriptive photo caption.' });
+  const now = new Date();
+  const isCover = req.body?.is_cover !== false;
+  if (isCover) await collections.media.updateMany({ placeId: place._id.toHexString(), status: 'published' }, { $set: { isCover: false } });
+  const mediaId = randomUUID();
+  await collections.media.insertOne({
+    _id: mediaId,
+    placeId: place._id.toHexString(),
+    objectPath,
+    altText,
+    mimeType: upload.mimeType,
+    status: 'published',
+    isCover,
+    createdBy: req.authUser.id,
+    createdAt: now,
+  });
+  if (isCover) await collections.places.updateOne({ _id: place._id }, { $set: { coverImageUrl: objectPath, updatedAt: now } });
+  await collections.audit.insertOne({
+    actorId: req.authUser.id,
+    action: 'staff_place_photo_published',
+    entityType: 'places',
+    entityId: place._id.toHexString(),
+    reason: `Published place photo${isCover ? ' as cover' : ''}`,
+    createdAt: now,
+  });
+  res.status(201).json({ id: mediaId, object_path: objectPath, is_cover: isCover });
+});
+
 app.post('/api/reviews', requireAuth, async (req, res) => {
   const role = await roleForUser(req.authUser.id);
-  if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public reviews.' });
+  if (['staff', 'moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Platform staff cannot submit public reviews.' });
   const placeId = String(req.body.placeId || req.body.target_place_id || '');
   const placeObjectId = toObjectId(placeId);
   if (!placeObjectId || !await collections.places.findOne({ _id: placeObjectId, status: 'published' })) {
@@ -2004,6 +2165,7 @@ app.post('/api/admin/submissions/:id/approve', requireAuth, requireRole('adminis
     region: suggestion.region || '',
     countryCode: suggestion.countryCode,
     countryName: suggestion.countryName || '',
+    timeZone: suggestion.timeZone || (suggestion.countryCode === 'RW' ? 'Africa/Kigali' : null),
     latitude: suggestion.latitude ?? null,
     longitude: suggestion.longitude ?? null,
   });
@@ -2233,7 +2395,7 @@ app.post('/api/rpc/:name', async (req, res) => {
     const targetRole = String(req.body.target_role || '');
     const enableRole = Boolean(req.body.enable_role);
     const reason = String(req.body.action_reason || '').trim();
-    if (!['moderator', 'administrator'].includes(targetRole) || reason.length < 10) {
+    if (!['staff', 'moderator', 'administrator'].includes(targetRole) || reason.length < 10) {
       return res.status(400).json({ message: 'Choose a valid staff role and provide a reason of at least 10 characters.' });
     }
     if (targetUserId === req.authUser.id && targetRole === 'administrator' && !enableRole) {
@@ -2243,6 +2405,8 @@ app.post('/api/rpc/:name', async (req, res) => {
       return res.status(404).json({ message: 'Target account not found.' });
     }
     if (enableRole) {
+      if (targetRole === 'staff') await collections.roles.deleteOne({ userId: targetUserId, role: 'moderator' });
+      if (targetRole === 'moderator') await collections.roles.deleteOne({ userId: targetUserId, role: 'staff' });
       await collections.roles.updateOne(
         { userId: targetUserId, role: targetRole },
         { $setOnInsert: { userId: targetUserId, role: targetRole, createdAt: new Date() } },
@@ -2832,69 +2996,138 @@ app.post('/api/rpc/:name', async (req, res) => {
   }
   if (name === 'search_places') {
     const query = String(req.body.search_query || '').trim();
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     const filters = req.body.filters || {};
-    const pageSize = Math.min(50, Number(req.body.page_size || 20));
-    const pageOffset = Number(req.body.page_offset || 0);
+    const pageSize = Math.min(50, Math.max(1, Number(req.body.page_size || 20)));
+    const pageOffset = Math.max(0, Number(req.body.page_offset || 0));
+    if (query.length > 200 || pageOffset > 10000) return res.status(400).json({ message: 'Search query or page offset exceeds the allowed limit.' });
+    const sortBy = String(req.body.sort_by || 'relevance');
+    const originLatitude = req.body.origin_latitude == null ? null : Number(req.body.origin_latitude);
+    const originLongitude = req.body.origin_longitude == null ? null : Number(req.body.origin_longitude);
+    const radiusKm = filters.radius_km == null || filters.radius_km === '' ? null : Number(filters.radius_km);
+    const minRating = filters.min_rating == null || filters.min_rating === '' ? null : Number(filters.min_rating);
+    const minReviews = filters.min_reviews == null || filters.min_reviews === '' ? null : Number(filters.min_reviews);
+    const hasOrigin = Number.isFinite(originLatitude) && Number.isFinite(originLongitude)
+      && originLatitude >= -90 && originLatitude <= 90 && originLongitude >= -180 && originLongitude <= 180;
+    if ((originLatitude !== null || originLongitude !== null) && !hasOrigin) return res.status(400).json({ message: 'Invalid device location coordinates.' });
+    if (minRating !== null && (!Number.isFinite(minRating) || minRating < 1 || minRating > 5)) return res.status(400).json({ message: 'Minimum rating must be between 1 and 5.' });
+    if (minReviews !== null && (!Number.isInteger(minReviews) || minReviews < 0)) return res.status(400).json({ message: 'Minimum review count must be a non-negative whole number.' });
+    if (radiusKm !== null && (!Number.isFinite(radiusKm) || radiusKm <= 0 || !hasOrigin)) {
+      return res.status(400).json({ message: 'A valid device location is required for radius filtering.' });
+    }
+    if (!['relevance', 'highest-rated', 'most-reviewed', 'recently-reviewed', 'distance'].includes(sortBy)) {
+      return res.status(400).json({ message: 'Unsupported place sort.' });
+    }
+    if (sortBy === 'distance' && !hasOrigin) return res.status(400).json({ message: 'Distance sorting requires a valid device location.' });
     let rows = await collections.places.find({ status: 'published' }).limit(500).toArray();
     if (isProduction && process.env.LENS_ALLOW_PREVIEW_SEED !== 'true') {
       rows = rows.filter((place) => !isPreviewDataSource(place.dataSource));
     }
     const selected = [];
-    for (const place of rows) {
-      const address = await collections.addresses.findOne({ placeId: place._id.toHexString() });
-      const category = await collections.categories.findOne({ _id: toObjectId(place.categoryId) });
-      const subcategory = place.subcategoryId ? await collections.categories.findOne({ _id: toObjectId(place.subcategoryId) }) : null;
-      const searchText = `${place.name} ${place.description || ''} ${(place.alternateNames || []).join(' ')} ${place.features?.join(' ') || ''} ${address?.locality || ''} ${address?.district || ''} ${address?.countryName || ''}`.toLowerCase();
-      let contentMatch = false;
-      if (query) {
-        contentMatch = searchText.includes(query.toLowerCase());
-        if (!contentMatch) {
-          const reviews = await collections.reviews.find({ placeId: place._id.toHexString(), status: 'published' }).toArray();
-          contentMatch = reviews.some((review) => `${review.title} ${review.body}`.toLowerCase().includes(query.toLowerCase()));
-          if (!contentMatch) {
-            const comments = await collections.comments.find({ status: 'published' }).toArray();
-            contentMatch = comments.some((comment) =>
-              comment.body.toLowerCase().includes(query.toLowerCase())
-              && reviews.some((review) => review._id === comment.reviewId),
-            );
-          }
-        }
+    const toMinutes = (value) => {
+      const match = String(value || '').match(/^(\d{1,2}):(\d{2})/);
+      return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+    };
+    const isOpenNow = (place, address, hours) => {
+      if (!place.openingHoursVerifiedAt || !address?.timeZone) return null;
+      if (place.operatingStatus === 'temporarily_closed' || place.operatingStatus === 'permanently_closed') return false;
+      let parts;
+      try {
+        parts = new Intl.DateTimeFormat('en-US', { timeZone: address.timeZone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+      } catch { return null; }
+      const part = (type) => parts.find((item) => item.type === type)?.value;
+      const weekdayIndex = ({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 })[part('weekday')];
+      const nowMinutes = Number(part('hour')) * 60 + Number(part('minute'));
+      const today = hours.find((item) => Number(item.weekday) === weekdayIndex);
+      const previous = hours.find((item) => Number(item.weekday) === (weekdayIndex + 6) % 7);
+      if (previous && !previous.isClosed && previous.closesNextDay) {
+        const previousClose = toMinutes(previous.closesAt);
+        if (previousClose !== null && nowMinutes < previousClose) return true;
       }
-      if (query && !contentMatch) continue;
-      if (filters.category && category?.slug !== filters.category && subcategory?.slug !== filters.category) continue;
-      if (filters.location) {
-        const locationText = `${address?.neighbourhood || ''} ${address?.locality || ''} ${address?.district || ''} ${address?.region || ''}`.toLowerCase();
-        if (!locationText.includes(String(filters.location).toLowerCase())) continue;
-      }
-      if (filters.country) {
-        const countryText = `${address?.countryCode || ''} ${address?.countryName || ''}`.toLowerCase();
-        if (!countryText.includes(String(filters.country).toLowerCase())) continue;
-      }
+      if (!today || today.isClosed) return false;
+      if (today.allDay) return true;
+      const opens = toMinutes(today.opensAt);
+      const closes = toMinutes(today.closesAt);
+      if (opens === null || closes === null) return null;
+      return today.closesNextDay ? (nowMinutes >= opens || nowMinutes < closes) : (nowMinutes >= opens && nowMinutes < closes);
+    };
+    const distanceBetween = (lat1, lon1, lat2, lon2) => {
+      const radians = (value) => value * Math.PI / 180;
+      const dLat = radians(lat2 - lat1); const dLon = radians(lon2 - lon1);
+      const a = Math.sin(dLat / 2) ** 2 + Math.cos(radians(lat1)) * Math.cos(radians(lat2)) * Math.sin(dLon / 2) ** 2;
+      return 6371 * 2 * Math.asin(Math.sqrt(a));
+    };
+    const processPlace = async (place) => {
       const normalized = await publicPlace(place);
-      selected.push({
+      const address = normalized.address?.[0] || {};
+      const category = normalized.category?.[0] || {};
+      const subcategory = normalized.subcategory?.[0] || {};
+      if (filters.category && category.slug !== filters.category && subcategory.slug !== filters.category) return null;
+      if (filters.subcategory && subcategory.slug !== filters.subcategory) return null;
+      const locationText = `${address.neighbourhood || ''} ${address.locality || ''} ${address.district || ''} ${address.region || ''} ${address.addressLine1 || ''} ${address.countryName || ''} ${address.countryCode || ''}`.toLowerCase();
+      if (filters.location && !locationText.includes(String(filters.location).toLowerCase())) return null;
+      if (filters.country && !`${address.countryCode || ''} ${address.countryName || ''}`.toLowerCase().includes(String(filters.country).toLowerCase())) return null;
+      if (filters.price_level != null && filters.price_level !== '' && Number(normalized.price_level) !== Number(filters.price_level)) return null;
+      const featureFilters = Array.isArray(filters.features) ? filters.features.map((value) => String(value).toLowerCase()) : [];
+      const placeFeatures = (normalized.features || []).map((value) => String(value).toLowerCase());
+      if (featureFilters.some((feature) => !placeFeatures.includes(feature))) return null;
+      if (minRating !== null && (normalized.averageRating == null || normalized.averageRating < minRating)) return null;
+      if (minReviews !== null && normalized.reviewCount < minReviews) return null;
+      if (sortBy === 'highest-rated' && normalized.reviewCount < 3) return null;
+      const hours = normalized.opening_hours || [];
+      const openNow = filters.open_now == null || filters.open_now === '' ? null : isOpenNow(place, address, hours);
+      if (filters.open_now === true && openNow !== true) return null;
+      if (filters.open_now === false && !(openNow === false || ['temporarily_closed', 'permanently_closed'].includes(place.operatingStatus))) return null;
+      let distanceKm = null;
+      if (hasOrigin && address.latitude != null && address.longitude != null) {
+        distanceKm = distanceBetween(originLatitude, originLongitude, Number(address.latitude), Number(address.longitude));
+      }
+      if (radiusKm !== null && (distanceKm === null || distanceKm > radiusKm)) return null;
+      let reviews = [];
+      let comments = [];
+      if (terms.length) {
+        const placeId = normalized.id;
+        reviews = await collections.reviews.find({ placeId, status: 'published' }).toArray();
+        if (reviews.length) comments = await collections.comments.find({ status: 'published', reviewId: { $in: reviews.map((item) => item._id) } }).toArray();
+      }
+      const searchText = [
+        JSON.stringify(place), category.name, category.slug, subcategory.name, subcategory.slug,
+        normalized.description, normalized.website_url, ...(place.alternateNames || []), ...(normalized.features || []),
+        address.addressLine1, address.addressLine2, address.neighbourhood, address.locality, address.district,
+        address.region, address.countryName, address.countryCode, normalized.price_level, normalized.operating_status,
+        ...normalized.contacts.flatMap((item) => [item.kind, item.value]),
+        ...hours.flatMap((item) => [item.weekday, item.opensAt, item.closesAt, item.isClosed ? 'closed' : 'open', item.allDay ? 'all day' : '']),
+        ...reviews.flatMap((item) => [item.title, item.body]), ...comments.map((item) => item.body),
+      ].filter((value) => value !== null && value !== undefined).join(' ').toLowerCase();
+      if (terms.length && !terms.every((term) => searchText.includes(term))) return null;
+      const exactName = query && normalized.name.toLowerCase() === query.toLowerCase();
+      const nameStarts = query && normalized.name.toLowerCase().startsWith(query.toLowerCase());
+      const nameContains = query && normalized.name.toLowerCase().includes(query.toLowerCase());
+      const relevance = exactName ? 300 : nameStarts ? 200 : nameContains ? 100 : 0;
+      return {
         id: normalized.id,
         slug: normalized.slug,
         name: normalized.name,
         description: normalized.description,
         website_url: normalized.website_url,
         category_id: normalized.category_id,
-        category_slug: category?.slug || '',
-        category_name: category?.name || '',
+        category_slug: category.slug || '',
+        category_name: category.name || '',
         subcategory_id: place.subcategoryId || null,
-        subcategory_slug: subcategory?.slug || '',
-        subcategory_name: subcategory?.name || '',
-        country_code: address?.countryCode || '',
-        country_name: address?.countryName || '',
-        region: address?.region || '',
-        district: address?.district || '',
-        locality: address?.locality || '',
-        neighbourhood: address?.neighbourhood || '',
-        address_line1: address?.addressLine1 || '',
-        address_line2: address?.addressLine2 || '',
-        postal_code: address?.postalCode || '',
-        time_zone: address?.timeZone || '',
-        latitude: address?.latitude ?? null,
-        longitude: address?.longitude ?? null,
+        subcategory_slug: subcategory.slug || '',
+        subcategory_name: subcategory.name || '',
+        country_code: address.countryCode || '',
+        country_name: address.countryName || '',
+        region: address.region || '',
+        district: address.district || '',
+        locality: address.locality || '',
+        neighbourhood: address.neighbourhood || '',
+        address_line1: address.addressLine1 || '',
+        address_line2: address.addressLine2 || '',
+        postal_code: address.postalCode || '',
+        time_zone: address.timeZone || '',
+        latitude: address.latitude ?? null,
+        longitude: address.longitude ?? null,
         contacts: normalized.contacts,
         opening_hours: normalized.opening_hours,
         opening_hours_verified_at: normalized.opening_hours_verified_at,
@@ -2913,30 +3146,36 @@ app.post('/api/rpc/:name', async (req, res) => {
         is_preview: normalized.is_preview,
         created_at: normalized.created_at,
         updated_at: normalized.updated_at,
-        distance_km: null,
+        distance_km: distanceKm,
         total_count: 0,
         search_match: null,
-      });
+        _relevance: relevance,
+      };
+    };
+    for (let offset = 0; offset < rows.length; offset += 25) {
+      const batch = await Promise.all(rows.slice(offset, offset + 25).map(processPlace));
+      selected.push(...batch.filter(Boolean));
     }
     selected.sort((a, b) => {
-      if (!query) return a.name.localeCompare(b.name);
-      const exactA = a.name.toLowerCase() === query.toLowerCase();
-      const exactB = b.name.toLowerCase() === query.toLowerCase();
-      if (exactA !== exactB) return exactA ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      if (sortBy === 'highest-rated') return (b.average_rating || 0) - (a.average_rating || 0) || b.review_count - a.review_count;
+      if (sortBy === 'most-reviewed') return b.review_count - a.review_count || a.name.localeCompare(b.name);
+      if (sortBy === 'recently-reviewed') return new Date(b.last_reviewed_at || 0) - new Date(a.last_reviewed_at || 0);
+      if (sortBy === 'distance') return (a.distance_km ?? Number.POSITIVE_INFINITY) - (b.distance_km ?? Number.POSITIVE_INFINITY);
+      return b._relevance - a._relevance || a.name.localeCompare(b.name);
     });
     const totalCount = selected.length;
-    const slice = selected.slice(pageOffset, pageOffset + pageSize).map((row) => ({ ...row, total_count: totalCount }));
+    const slice = selected.slice(pageOffset, pageOffset + pageSize).map(({ _relevance, ...row }) => ({ ...row, total_count: totalCount }));
     return res.json(slice);
   }
   if (name === 'search_place_review_matches') {
     const placeIds = Array.isArray(req.body.target_place_ids) ? req.body.target_place_ids : [];
     const query = String(req.body.search_query || '').trim().toLowerCase();
+    const terms = query.split(/\s+/).filter(Boolean);
     const matches = [];
     for (const placeId of placeIds) {
       const reviews = await collections.reviews.find({ placeId, status: 'published' }).toArray();
       for (const review of reviews) {
-        if (`${review.title} ${review.body}`.toLowerCase().includes(query)) {
+        if (terms.every((term) => `${review.title} ${review.body}`.toLowerCase().includes(term))) {
           matches.push({
             place_id: placeId,
             match_type: 'review',
@@ -2945,7 +3184,7 @@ app.post('/api/rpc/:name', async (req, res) => {
           break;
         }
         const comments = await collections.comments.find({ reviewId: review._id, status: 'published' }).toArray();
-        const comment = comments.find((item) => item.body.toLowerCase().includes(query));
+        const comment = comments.find((item) => terms.every((term) => item.body.toLowerCase().includes(term)));
         if (comment) {
           matches.push({
             place_id: placeId,
@@ -2994,7 +3233,7 @@ app.post('/api/rpc/:name', async (req, res) => {
       reviewData: req.body.review_data || req.body.reviewData,
     };
     const role = await roleForUser(req.authUser.id);
-    if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public place contributions.' });
+    if (['staff', 'moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Platform staff must use the internal place-management workflow.' });
     const placeData = req.body.placeData || {};
     const reviewData = req.body.reviewData || null;
     const nameText = String(placeData.name || '').trim();
@@ -3039,7 +3278,7 @@ app.post('/api/rpc/:name', async (req, res) => {
   if (name === 'submit_review') {
     const placeId = String(req.body.target_place_id || '');
     const role = await roleForUser(req.authUser.id);
-    if (role === 'moderator' || role === 'administrator') return res.status(403).json({ message: 'Platform staff cannot submit public reviews.' });
+    if (['staff', 'moderator', 'administrator'].includes(role)) return res.status(403).json({ message: 'Platform staff cannot submit public reviews.' });
     if (!await collections.places.findOne({ _id: toObjectId(placeId), status: 'published' })) {
       return res.status(404).json({ message: 'Published place not found.' });
     }
@@ -3280,6 +3519,7 @@ app.post('/api/rpc/:name', async (req, res) => {
         region: suggestion.region || '',
         countryCode: suggestion.countryCode,
         countryName: suggestion.countryName || '',
+        timeZone: suggestion.timeZone || (suggestion.countryCode === 'RW' ? 'Africa/Kigali' : null),
         latitude: suggestion.latitude ?? null,
         longitude: suggestion.longitude ?? null,
       });
@@ -3804,9 +4044,10 @@ app.post('/api/data/query', async (req, res) => {
     }
     if (table === 'places') {
       const role = user ? await roleForUser(user.id) : null;
-      const isStaff = ['moderator', 'administrator'].includes(role);
+      const isStaff = ['staff', 'moderator', 'administrator'].includes(role);
+      const canViewNonPublic = ['moderator', 'administrator'].includes(role);
       const filter = {};
-      if (isStaff && filters.status && ['draft', 'published', 'suspended', 'archived'].includes(String(filters.status))) {
+      if (canViewNonPublic && filters.status && ['draft', 'published', 'suspended', 'archived'].includes(String(filters.status))) {
         filter.status = String(filters.status);
       } else {
         filter.status = 'published';
@@ -4275,7 +4516,40 @@ app.use('/api/data', requireAuth, async (req, res) => {
   res.status(404).json({ message: 'Use the Mongo data query endpoint.' });
 });
 
-const uploadDir = path.join('/tmp', 'lens-uploads');
+const uploadDir = path.resolve(process.env.LENS_UPLOAD_DIR || path.join(os.tmpdir(), 'lens-uploads'));
+const useLocalTestObjectStorage = process.env.NODE_ENV === 'test'
+  && process.env.LENS_USE_MOCK_DB === 'true'
+  && !strictProduction;
+const localTestObjectDir = path.join(uploadDir, '.test-object-storage');
+
+async function putStoredObject({ Key, Body, ContentType }) {
+  if (useLocalTestObjectStorage) {
+    await mkdir(localTestObjectDir, { recursive: true });
+    await writeFile(path.join(localTestObjectDir, path.basename(Key)), Body, { flag: 'w' });
+    return {};
+  }
+  return r2Client.send(new PutObjectCommand({ Bucket: r2Bucket, Key, Body, ContentType }));
+}
+
+async function deleteStoredObject(Key) {
+  if (useLocalTestObjectStorage) {
+    try { await unlink(path.join(localTestObjectDir, path.basename(Key))); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return {};
+  }
+  return r2Client.send(new DeleteObjectCommand({ Bucket: r2Bucket, Key }));
+}
+
+async function getStoredObject(Key) {
+  if (useLocalTestObjectStorage) {
+    const filePath = path.join(localTestObjectDir, path.basename(Key));
+    try { await readFile(filePath); }
+    catch (error) { if (error.code === 'ENOENT') return { Body: null }; throw error; }
+    return { Body: createReadStream(filePath) };
+  }
+  return r2Client.send(new GetObjectCommand({ Bucket: r2Bucket, Key }));
+}
+
 const storage = multer({
   dest: uploadDir,
   limits: { fileSize: 15 * 1024 * 1024 },
@@ -4309,10 +4583,7 @@ app.post('/api/uploads/:bucket/remove', requireAuth, async (req, res) => {
     if (!targetPath.startsWith(uploadDir + path.sep)) {
       return res.status(403).json({ message: 'Invalid upload file reference.' });
     }
-    await r2Client.send(new DeleteObjectCommand({
-  Bucket: r2Bucket,
-  Key: upload.fileName,
-}));
+    await deleteStoredObject(upload.fileName);
 
 await removeStoredFile(targetPath);
     await Promise.all([
@@ -4356,12 +4627,7 @@ app.post('/api/uploads/:bucket', requireAuth, (req, res, next) => {
   const fileName = `${randomUUID()}${extension}`;
   const objectPath = `/uploads/${fileName}`;
   try {
-    await r2Client.send(new PutObjectCommand({
-      Bucket: r2Bucket,
-      Key: fileName,
-      Body: contents,
-      ContentType: req.file.mimetype,
-    }));
+    await putStoredObject({ Key: fileName, Body: contents, ContentType: req.file.mimetype });
   } catch (error) {
     await removeStoredFile(req.file.path);
     throw error;
@@ -4380,10 +4646,7 @@ app.post('/api/uploads/:bucket', requireAuth, (req, res, next) => {
   } catch (error) {
     await removeStoredFile(req.file.path);
     try {
-      await r2Client.send(new DeleteObjectCommand({
-        Bucket: r2Bucket,
-        Key: fileName,
-      }));
+      await deleteStoredObject(fileName);
     } catch (cleanupError) {
       console.error('[LENS] Failed to clean up R2 upload:', cleanupError);
     }
@@ -4454,10 +4717,7 @@ app.get('/uploads/:fileName', async (req, res) => {
     }
   }
   try {
-    const result = await r2Client.send(new GetObjectCommand({
-      Bucket: r2Bucket,
-      Key: upload.fileName,
-    }));
+    const result = await getStoredObject(upload.fileName);
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', 'inline');

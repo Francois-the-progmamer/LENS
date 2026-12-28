@@ -115,42 +115,57 @@ export function PlaceDataProvider({ children }) {
       return undefined;
     }
     let active = true;
+    let loadVersion = 0;
+    const loadPlaces = async () => {
+      const currentVersion = ++loadVersion;
+      setLoading(true);
+      try {
+        const [categoryResult, placeResult] = await Promise.all([
+          supabase.from('place_categories').select('id,parent_id,slug,name,icon_key,theme_key,sort_order').eq('is_active', true).order('sort_order'),
+          supabase.from('places')
+            .select('id,slug,name,description,website_url,data_source,data_source_url,created_at,updated_at,cover_image_url,price_level,features,operating_status,verification_status,opening_hours_verified_at,category_id,category:place_categories!places_category_id_fkey(id,name,slug,icon_key,theme_key),subcategory:place_categories!places_subcategory_id_fkey(name,slug),address:place_addresses!place_addresses_place_id_fkey(address_line1,address_line2,neighbourhood,locality,district,region,country_code,country_name,latitude,longitude),contacts:place_contacts!place_contacts_place_id_fkey(kind,value,is_public),opening_hours:place_opening_hours!place_opening_hours_place_id_fkey(weekday,is_closed,all_day,opens_at,closes_at,closes_next_day),photos:place_media!place_media_place_id_fkey(object_path,alt_text,source_url,is_cover)')
+            .eq('status', 'published')
+            .order('name'),
+        ]);
+        if (categoryResult.error) throw categoryResult.error;
+        if (placeResult.error) throw placeResult.error;
+        if (!active || currentVersion !== loadVersion) return;
 
-    Promise.all([
-      supabase.from('place_categories').select('id,parent_id,slug,name,icon_key,theme_key,sort_order').eq('is_active', true).order('sort_order'),
-      supabase.from('places')
-        .select('id,slug,name,description,website_url,data_source,data_source_url,created_at,updated_at,cover_image_url,price_level,features,operating_status,verification_status,opening_hours_verified_at,category_id,category:place_categories!places_category_id_fkey(id,name,slug,icon_key,theme_key),subcategory:place_categories!places_subcategory_id_fkey(name,slug),address:place_addresses!place_addresses_place_id_fkey(address_line1,address_line2,neighbourhood,locality,district,region,country_code,country_name,latitude,longitude),contacts:place_contacts!place_contacts_place_id_fkey(kind,value,is_public),opening_hours:place_opening_hours!place_opening_hours_place_id_fkey(weekday,is_closed,all_day,opens_at,closes_at,closes_next_day),photos:place_media!place_media_place_id_fkey(object_path,alt_text,source_url,is_cover)')
-        .eq('status', 'published')
-        .order('name'),
-    ]).then(([categoryResult, placeResult]) => {
-      if (categoryResult.error) throw categoryResult.error;
-      if (placeResult.error) throw placeResult.error;
-      if (!active) return;
-
-      const normalizedCategories = categoryResult.data.filter((item) => !item.parent_id).map((item) => {
-        const local = categoryByName.get(item.name);
-        return { ...local, id: item.id, name: item.name, slug: item.slug, icon: item.icon_key || local?.icon || 'Ellipsis', color: item.theme_key || local?.color || 'blue' };
-      });
-      const activeRootIds = new Set(normalizedCategories.map((item) => item.id));
-      setSubcategories(categoryResult.data.filter((item) => item.parent_id && activeRootIds.has(item.parent_id)).map((item) => ({
-        id: item.id,
-        parentId: item.parent_id,
-        name: item.name,
-        slug: item.slug,
-      })));
-      setCategories(normalizedCategories);
-      setPlaces(placeResult.data.map(toPlace));
-      setError('');
-    }).catch((loadError) => {
-      if (active) {
-        setPlaces([]);
-        setCategories([]);
-        setSubcategories([]);
-        setError(loadError.message || 'Published place data could not be loaded.');
+        const normalizedCategories = categoryResult.data.filter((item) => !item.parent_id).map((item) => {
+          const local = categoryByName.get(item.name);
+          return { ...local, id: item.id, name: item.name, slug: item.slug, icon: item.icon_key || local?.icon || 'Ellipsis', color: item.theme_key || local?.color || 'blue' };
+        });
+        const activeRootIds = new Set(normalizedCategories.map((item) => item.id));
+        setSubcategories(categoryResult.data.filter((item) => item.parent_id && activeRootIds.has(item.parent_id)).map((item) => ({
+          id: item.id,
+          parentId: item.parent_id,
+          name: item.name,
+          slug: item.slug,
+        })));
+        setCategories(normalizedCategories);
+        setPlaces(placeResult.data.map(toPlace));
+        setError('');
+      } catch (loadError) {
+        if (active && currentVersion === loadVersion) {
+          setPlaces([]);
+          setCategories([]);
+          setSubcategories([]);
+          setError(loadError.message || 'Published place data could not be loaded.');
+        }
+      } finally {
+        if (active && currentVersion === loadVersion) setLoading(false);
       }
-    }).finally(() => { if (active) setLoading(false); });
-
-    return () => { active = false; };
+    };
+    void loadPlaces();
+    window.addEventListener('lens:places-updated', loadPlaces);
+    const refreshInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void loadPlaces();
+    }, 60000);
+    return () => {
+      active = false;
+      window.clearInterval(refreshInterval);
+      window.removeEventListener('lens:places-updated', loadPlaces);
+    };
   }, []);
 
   const value = useMemo(() => {

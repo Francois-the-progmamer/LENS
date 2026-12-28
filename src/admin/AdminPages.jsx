@@ -155,6 +155,7 @@ function ReviewModerationQueue() {
     if (updateError) setError(authErrorMessage(updateError));
     else {
       setMessage(decision === 'accepted' ? 'Listing information was reviewed and applied.' : 'Listing request was rejected.');
+      if (decision === 'accepted') window.dispatchEvent(new Event('lens:places-updated'));
       await loadQueue();
     }
     setBusyId('');
@@ -421,7 +422,7 @@ export function AdminDashboard() {
     <PlaceDirectoryManager />
     <PlaceCategoryManager /><RatingCriteriaManager />{error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}{loading && <p role="status">Loading member roles…</p>}
     <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Access control</p><h2>User management</h2></div><ShieldCheck size={21} /></div><label className="form-section admin-filter"><span className="field-label">Filter by name, handle or role</span><input value={memberFilter} onChange={(event) => setMemberFilter(event.target.value)} placeholder="Search members" /></label>
-    <div className="admin-member-list">{filteredMembers.map((member) => { const roles = member.user_roles.map((item) => item.role); return <article className="admin-member" key={member.id}><div><h2>{member.display_name}</h2><Link to={`/profile/${member.handle}`}>@{member.handle}</Link><div className="admin-role-list">{roles.map((role) => <span key={role}>{role.replaceAll('_', ' ')}</span>)}</div></div><div className="admin-role-actions">{['moderator', 'administrator'].map((role) => <button key={role} className="text-link" type="button" disabled={busyId === member.id || (member.id === user.id && role === 'administrator' && roles.includes(role))} onClick={() => changeRole(member, role, !roles.includes(role))}>{roles.includes(role) ? `Remove ${role}` : `Grant ${role}`}</button>)}</div></article>; })}</div>
+    <div className="admin-member-list">{filteredMembers.map((member) => { const roles = member.user_roles.map((item) => item.role); return <article className="admin-member" key={member.id}><div><h2>{member.display_name}</h2><Link to={`/profile/${member.handle}`}>@{member.handle}</Link><div className="admin-role-list">{roles.map((role) => <span key={role}>{role.replaceAll('_', ' ')}</span>)}</div></div><div className="admin-role-actions">{['staff', 'moderator', 'administrator'].map((role) => <button key={role} className="text-link" type="button" disabled={busyId === member.id || (member.id === user.id && role === 'administrator' && roles.includes(role))} onClick={() => changeRole(member, role, !roles.includes(role))}>{roles.includes(role) ? `Remove ${role}` : `Grant ${role}`}</button>)}</div></article>; })}</div>
     </section>
     <div className="admin-footer"><p>Use privilege escalation only for verified LENS staff. Keep provider service keys out of the browser and audit role changes.</p><Link className="text-link" to="/moderation">Open moderation queue <ArrowRight size={14} /></Link></div>
   </div>;
@@ -481,7 +482,7 @@ function PlaceDirectoryManager() {
       action_reason: reason.trim(),
     });
     if (updateError) setError(authErrorMessage(updateError));
-    else await load();
+    else { window.dispatchEvent(new Event('lens:places-updated')); await load(); }
     setBusyId('');
   };
   const filteredPlaces = places.filter((place) => `${place.name} ${place.slug} ${place.category?.name || ''} ${place.status}`.toLowerCase().includes(filter.toLowerCase()));

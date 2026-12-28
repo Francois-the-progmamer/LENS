@@ -26,6 +26,7 @@ const WriteReview = lazy(() => import('./reviews/WriteReview'));
 const AdminDashboard = lazy(() => import('./admin/AdminPages').then((module) => ({ default: module.AdminDashboard })));
 const AppealsPage = lazy(() => import('./admin/AdminPages').then((module) => ({ default: module.AppealsPage })));
 const ModeratorDashboard = lazy(() => import('./admin/AdminPages').then((module) => ({ default: module.ModeratorDashboard })));
+const StaffPlacesPage = lazy(() => import('./admin/StaffPlacesPage'));
 const iconMap = { Utensils, BedDouble, HeartPulse, GraduationCap, ShoppingBag, Compass, Bus, Ellipsis };
 
 function Header() {
@@ -96,7 +97,7 @@ function Header() {
           <NavLink to="/suggest-place">Add a place</NavLink>
           <NavLink to="/saved">Saved places</NavLink>
           {configured && user ? <div className="nav-account">
-            {role === 'moderator' || role === 'administrator' ? <Link to={role === 'administrator' ? '/admin' : '/moderation'}>Operations</Link> : null}
+            {role === 'administrator' || role === 'moderator' ? <Link to={role === 'administrator' ? '/admin' : '/moderation'}>Operations</Link> : role === 'staff' ? <Link to="/staff">Place management</Link> : null}
             <Link to="/appeals">Appeals</Link>
             <Link className="nav-notifications" to="/notifications" aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'}>
               <Bell size={16} />
@@ -1023,6 +1024,7 @@ function App() {
     <Route path="/account" element={<ProtectedRoute><Layout><AccountManagement /></Layout></ProtectedRoute>} />
     <Route path="/notifications" element={<ProtectedRoute><Layout><NotificationsPage /></Layout></ProtectedRoute>} />
     <Route path="/contributions" element={<ProtectedRoute><Layout><ContributionHistory /></Layout></ProtectedRoute>} />
+    <Route path="/staff" element={<ProtectedRoute roles={['staff', 'administrator']}><Layout><Suspense fallback={<div className="page-shell"><p role="status">Loading place tools…</p></div>}><StaffPlacesPage /></Suspense></Layout></ProtectedRoute>} />
     <Route path="/moderation" element={<ProtectedRoute roles={['moderator', 'administrator']}><Layout><Suspense fallback={<div className="page-shell"><p role="status">Loading moderation tools…</p></div>}><ModeratorDashboard /></Suspense></Layout></ProtectedRoute>} />
     <Route path="/admin" element={<ProtectedRoute roles={['administrator']}><Layout><Suspense fallback={<div className="page-shell"><p role="status">Loading administration tools…</p></div>}><AdminDashboard /></Suspense></Layout></ProtectedRoute>} />
     <Route path="/appeals" element={<ProtectedRoute><Layout><Suspense fallback={<div className="page-shell"><p role="status">Loading appeals…</p></div>}><AppealsPage /></Suspense></Layout></ProtectedRoute>} />

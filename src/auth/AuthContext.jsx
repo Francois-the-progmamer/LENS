@@ -41,7 +41,9 @@ export function AuthProvider({ children }) {
       ? 'administrator'
       : roles.includes('moderator')
         ? 'moderator'
-        : roles.includes('registered_user')
+        : roles.includes('staff')
+          ? 'staff'
+          : roles.includes('registered_user')
           ? 'registered_user'
           : null;
 

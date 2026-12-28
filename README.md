@@ -76,7 +76,7 @@ LENS supports two deployment modes:
    LOCAL_AUTO_VERIFY=true
    ```
    Optional integrations:
-   - **SMTP email delivery**: `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`
+   - **Google Apps Script email delivery**: `LENS_EMAIL_WEB_APP_URL`, `LENS_EMAIL_SECRET` (the shared secret must remain private and be configured in the deployment host's secret settings)
    - **Direct Google OAuth**: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `VITE_GOOGLE_OAUTH_ENABLED=true`
    - **Staff seeding** (`npm run seed:mongo`): `LENS_ADMIN_EMAIL`, `LENS_ADMIN_PASSWORD`, `LENS_MODERATOR_EMAIL`, `LENS_MODERATOR_PASSWORD` (unique, >= 12 chars locally, >= 16 chars in production; no default passwords exist)
 
@@ -175,6 +175,16 @@ LENS supports two deployment modes:
 - **Auth callback redirects fail or show expired link**: Add exact `https://<your-production-domain>/auth/callback` to Supabase Auth Redirect URLs.
 - **Account deletion returns non-2xx**: Confirm `supabase functions deploy delete-account` succeeded and the user session is fresh.
 - **Empty `/explore` page in production**: Production builds intentionally never fall back to static `src/data.js` sample listings. Import verified real records per [docs/DATA_IMPORT_AND_VERIFICATION.md](docs/DATA_IMPORT_AND_VERIFICATION.md).
+
+### Place-management staff permissions
+
+- Administrators can grant or revoke the separate `staff` role from **Admin → User management**.
+- Staff accounts use `/staff` to create and immediately publish place listings, and to add or replace cover photos on published listings.
+- Published-place data refreshes immediately after in-app listing actions and automatically revalidates every 60 seconds while a page is visible, so other open sessions pick up changes without a manual reload.
+- Only administrators can remove an existing published place photo.
+- The `staff` role does not grant moderation access. Staff cannot submit public place suggestions, create reviews, or publish reviews. Review moderation remains restricted to moderators and administrators.
+- Apply the `20261228110000_lens_staff_place_manager_role.sql` migration before granting the role. The comprehensive search migration is `20261228120000_lens_comprehensive_place_search.sql`.
+- Rwanda place-entry forms include all five provinces (including Kigali City) and the 30 districts; non-Rwanda submissions retain free-text regional fields.
 
 ### Supabase Smoke-Test Checklist
 
