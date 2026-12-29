@@ -274,6 +274,7 @@ app.use('/api', rateLimit({
 }));
 
 let db;
+let mongoClient = null;
 let usingMockDb = false;
 const requireMongo = strictProduction;
 const forceMockInTest = !isProduction && process.env.LENS_USE_MOCK_DB === 'true';
@@ -285,13 +286,19 @@ if (requireMongo && !isValidMongoUri(mongoUri)) {
 }
 if (candidateMongoUri) {
   try {
-    const client = new MongoClient(candidateMongoUri, {
+    mongoClient = new MongoClient(candidateMongoUri, {
       serverSelectionTimeoutMS: mongoUri ? 2500 : 1200,
     });
-    await client.connect();
-    db = client.db(databaseName);
+    await mongoClient.connect();
+    db = mongoClient.db(databaseName);
     console.log(`[LENS] Connected to MongoDB database "${databaseName}" (${mongoUri ? 'configured URI' : 'local default'}).`);
   } catch (error) {
+    try {
+      await mongoClient?.close();
+    } catch {
+      // Ignore cleanup errors after failed connection.
+    }
+    mongoClient = null;
     if (requireMongo) throw error;
     const persistPath = (!isProduction && process.env.LENS_DATA_PATH)
       ? path.resolve(process.env.LENS_DATA_PATH)
@@ -1957,69 +1964,101 @@ app.post('/api/staff/places', requireAuth, requireRole('staff', 'administrator',
   const slugBase = name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 120) || 'place';
   const slug = `${slugBase}-${placeId.slice(0, 8)}`;
 
-  await collections.places.insertOne({
-    _id: placeObjectId,
-    slug,
-    name,
-    alternateNames: Array.isArray(payload.alternate_names) ? payload.alternate_names.map((item) => String(item).trim().slice(0, 120)).filter(Boolean).slice(0, 20) : [],
-    categoryId: categoryId || null,
-    subcategoryId: payload.subcategory_id || null,
-    description,
-    websiteUrl: websiteUrl || '',
-    coverImageUrl: initialPhoto?.objectPath || '',
-    status: 'published',
-    createdBy: req.authUser.id,
-    publishedBy: req.authUser.id,
-    verificationStatus: 'unverified',
-    dataSource: 'staff_created',
-    features: Array.isArray(payload.features) ? payload.features.map((item) => String(item).trim().slice(0, 80)).filter(Boolean).slice(0, 40) : [],
-    priceLevel,
-    operatingStatus,
-    createdAt: now,
-    updatedAt: now,
-  });
+  const initialPhotoMediaId = initialPhoto ? randomUUID() : null;
+  let session;
 
-  await collections.addresses.insertOne({
-    placeId,
-    addressLine1: String(payload.address_line1 || locality || district).trim().slice(0, 240),
-    locality,
-    district,
-    region,
-    countryCode,
-    countryName: String(payload.country_name || (countryCode === 'RW' ? 'Rwanda' : '')).trim().slice(0, 100),
-    timeZone: String(payload.time_zone || (countryCode === 'RW' ? 'Africa/Kigali' : '')).trim() || null,
-    latitude: Number.isFinite(Number(payload.latitude)) && payload.latitude !== '' ? Number(payload.latitude) : null,
-    longitude: Number.isFinite(Number(payload.longitude)) && payload.longitude !== '' ? Number(payload.longitude) : null,
-  });
+  try {
+    session = usingMockDb ? db.startSession() : mongoClient?.startSession();
 
-  if (initialPhoto) {
-    await collections.media.insertOne({
-      _id: randomUUID(),
-      placeId,
-      objectPath: initialPhoto.objectPath,
-      altText: initialPhoto.altText,
-      mimeType: initialPhoto.upload.mimeType,
-      status: 'published',
-      isCover: true,
-      createdBy: req.authUser.id,
-      createdAt: now,
+    if (!session) {
+      return res.status(503).json({
+        message: 'Place creation is temporarily unavailable. Please try again.',
+      });
+    }
+
+    await session.withTransaction(async () => {
+      await collections.places.insertOne({
+        _id: placeObjectId,
+        slug,
+        name,
+        alternateNames: Array.isArray(payload.alternate_names) ? payload.alternate_names.map((item) => String(item).trim().slice(0, 120)).filter(Boolean).slice(0, 20) : [],
+        categoryId: categoryId || null,
+        subcategoryId: payload.subcategory_id || null,
+        description,
+        websiteUrl: websiteUrl || '',
+        coverImageUrl: initialPhoto?.objectPath || '',
+        status: 'published',
+        createdBy: req.authUser.id,
+        publishedBy: req.authUser.id,
+        verificationStatus: 'unverified',
+        dataSource: 'staff_created',
+        features: Array.isArray(payload.features) ? payload.features.map((item) => String(item).trim().slice(0, 80)).filter(Boolean).slice(0, 40) : [],
+        priceLevel,
+        operatingStatus,
+        createdAt: now,
+        updatedAt: now,
+      }, { session });
+
+      await collections.addresses.insertOne({
+        placeId,
+        addressLine1: String(payload.address_line1 || locality || district).trim().slice(0, 240),
+        locality,
+        district,
+        region,
+        countryCode,
+        countryName: String(payload.country_name || (countryCode === 'RW' ? 'Rwanda' : '')).trim().slice(0, 100),
+        timeZone: String(payload.time_zone || (countryCode === 'RW' ? 'Africa/Kigali' : '')).trim() || null,
+        latitude: Number.isFinite(Number(payload.latitude)) && payload.latitude !== '' ? Number(payload.latitude) : null,
+        longitude: Number.isFinite(Number(payload.longitude)) && payload.longitude !== '' ? Number(payload.longitude) : null,
+      }, { session });
+
+      if (initialPhoto) {
+        await collections.media.insertOne({
+          _id: initialPhotoMediaId,
+          placeId,
+          objectPath: initialPhoto.objectPath,
+          altText: initialPhoto.altText,
+          mimeType: initialPhoto.upload.mimeType,
+          status: 'published',
+          isCover: true,
+          createdBy: req.authUser.id,
+          createdAt: now,
+        }, { session });
+      }
+
+      const publicContacts = [
+        ...(phone ? [{ placeId, kind: 'phone', value: phone, isPublic: true }] : []),
+        ...(email ? [{ placeId, kind: 'email', value: email, isPublic: true }] : []),
+        ...(websiteUrl ? [{ placeId, kind: 'website', value: websiteUrl, isPublic: true }] : []),
+      ];
+
+      if (publicContacts.length) {
+        await collections.contacts.insertMany(publicContacts, { session });
+      }
+
+      await collections.audit.insertOne({
+        actorId: req.authUser.id,
+        action: 'staff_place_created_and_published',
+        entityType: 'places',
+        entityId: placeId,
+        reason: 'Created through staff place-management workflow',
+        createdAt: now,
+      }, { session });
     });
+
+    return res.status(201).json({ id: placeId, slug, status: 'published' });
+  } catch (error) {
+    console.error('[LENS] Atomic staff place creation failed:', error?.message);
+    return res.status(500).json({
+      message: 'The place could not be created. No changes were saved. Please try again.',
+    });
+  } finally {
+    try {
+      await session?.endSession();
+    } catch (endError) {
+      console.error('[LENS] Could not end place-creation database session:', endError?.message);
+    }
   }
-  const publicContacts = [
-    ...(phone ? [{ placeId, kind: 'phone', value: phone, isPublic: true }] : []),
-    ...(email ? [{ placeId, kind: 'email', value: email, isPublic: true }] : []),
-    ...(websiteUrl ? [{ placeId, kind: 'website', value: websiteUrl, isPublic: true }] : []),
-  ];
-  if (publicContacts.length) await collections.contacts.insertMany(publicContacts);
-  await collections.audit.insertOne({
-    actorId: req.authUser.id,
-    action: 'staff_place_created_and_published',
-    entityType: 'places',
-    entityId: placeId,
-    reason: 'Created through staff place-management workflow',
-    createdAt: now,
-  });
-  res.status(201).json({ id: placeId, slug, status: 'published' });
 });
 
 app.delete('/api/admin/places/:id/photos/:photoId', requireAuth, requireRole('administrator'), async (req, res) => {

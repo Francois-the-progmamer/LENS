@@ -259,18 +259,24 @@ class MockCollection {
     return new MockCursor(matched, options.projection);
   }
 
-  async insertOne(doc) {
+  async insertOne(doc, options = {}) {
     const copy = cloneValue(doc);
     if (copy._id === undefined) copy._id = new ObjectId();
-    this.docs.push(copy);
-    this._onMutate?.();
+
+    if (typeof options.session?._stageInsert === 'function') {
+      options.session._stageInsert(this, copy);
+    } else {
+      this.docs.push(copy);
+      this._onMutate?.();
+    }
+
     return { acknowledged: true, insertedId: copy._id };
   }
 
-  async insertMany(docs) {
+  async insertMany(docs, options = {}) {
     const insertedIds = {};
     for (let i = 0; i < docs.length; i++) {
-      const res = await this.insertOne(docs[i]);
+      const res = await this.insertOne(docs[i], options);
       insertedIds[i] = res.insertedId;
     }
     return { acknowledged: true, insertedCount: docs.length, insertedIds };
@@ -455,6 +461,55 @@ export function createMockDb({ persistPath = '' } = {}) {
     collection(name) {
       if (!map.has(name)) map.set(name, new MockCollection(name, scheduleSave));
       return map.get(name);
+    },
+
+    startSession() {
+      let ended = false;
+      let active = false;
+      let staged = new Map();
+
+      return {
+        _stageInsert(collection, document) {
+          if (!active || ended) {
+            throw new Error('Mock transaction session is not active.');
+          }
+          if (!staged.has(collection)) staged.set(collection, []);
+          staged.get(collection).push(document);
+        },
+
+        async withTransaction(callback) {
+          if (ended || active) {
+            throw new Error('Mock transaction session cannot start another transaction.');
+          }
+
+          active = true;
+          staged = new Map();
+
+          try {
+            const result = await callback();
+
+            // Commit all staged inserts synchronously.
+            for (const [collection, documents] of staged.entries()) {
+              collection.docs.push(...documents);
+            }
+
+            if (staged.size > 0) scheduleSave();
+            return result;
+          } catch (error) {
+            staged.clear();
+            throw error;
+          } finally {
+            active = false;
+            staged.clear();
+          }
+        },
+
+        async endSession() {
+          active = false;
+          staged.clear();
+          ended = true;
+        },
+      };
     },
   };
 }
