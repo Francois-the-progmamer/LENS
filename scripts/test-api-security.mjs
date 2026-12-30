@@ -215,6 +215,309 @@ try {
   const modData = await modLogin.json();
   const modHeader = { Authorization: `Bearer ${modData.session.access_token}`, 'Content-Type': 'application/json' };
 
+  // AI place drafts: administrator-only access and input validation
+  {
+    const draftPayload = {
+      draft: {
+        name: 'AI Draft Test Cafe',
+        description: 'A test draft created by the API security test.',
+        locality: 'Kigali',
+        country_code: 'RW',
+        country_name: 'Rwanda',
+        operating_status: 'unknown',
+        evidence: [],
+        model: 'test-model',
+      },
+    };
+
+    const createDraft = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify(draftPayload),
+    });
+    assert.equal(createDraft.status, 201);
+    const createdDraft = await createDraft.json();
+    assert.ok(createdDraft.id);
+    assert.equal(createdDraft.status, 'pending');
+
+    const listDrafts = await fetch(`${baseUrl}/api/admin/ai-place-drafts?status=pending`, {
+      headers: adminHeader,
+    });
+    assert.equal(listDrafts.status, 200);
+    const listedDrafts = await listDrafts.json();
+    assert.ok(listedDrafts.drafts.some((item) =>
+      item.id === createdDraft.id &&
+      item.data.name === 'AI Draft Test Cafe' &&
+      item.status === 'pending'
+    ));
+    // Administrator can edit a pending AI draft
+    const editedDraftPayload = {
+      draft: {
+        ...draftPayload.draft,
+        name: 'AI Draft Test Cafe Updated',
+        description: 'Updated and reviewed by the administrator.',
+      },
+    };
+
+    const editDraft = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}`, {
+      method: 'PATCH',
+      headers: adminHeader,
+      body: JSON.stringify(editedDraftPayload),
+    });
+    assert.equal(editDraft.status, 200);
+
+    const listEditedDrafts = await fetch(`${baseUrl}/api/admin/ai-place-drafts?status=pending`, {
+      headers: adminHeader,
+    });
+    assert.equal(listEditedDrafts.status, 200);
+    const editedDrafts = await listEditedDrafts.json();
+    assert.ok(editedDrafts.drafts.some((item) =>
+      item.id === createdDraft.id &&
+      item.data.name === 'AI Draft Test Cafe Updated' &&
+      item.data.description === 'Updated and reviewed by the administrator.' &&
+      item.status === 'pending'
+    ));
+
+    // Administrator can approve a pending draft and publish its place
+    const approveDraft = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}/approve`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({}),
+    });
+    assert.equal(approveDraft.status, 200);
+    const approvedResult = await approveDraft.json();
+    assert.ok(approvedResult.id);
+    assert.equal(approvedResult.status, 'published');
+    assert.equal(approvedResult.draftStatus, 'approved');
+
+    // An approved draft cannot be approved a second time
+    const approveAgain = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}/approve`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({}),
+    });
+    assert.equal(approveAgain.status, 409);
+
+    // Approved drafts cannot be edited
+    const editApprovedDraft = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}`, {
+      method: 'PATCH',
+      headers: adminHeader,
+      body: JSON.stringify(editedDraftPayload),
+    });
+    assert.equal(editApprovedDraft.status, 409);
+
+    // Create a second draft for rejection testing
+    const rejectionDraftResponse = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({
+        draft: {
+          name: 'AI Draft Rejection Test',
+          description: 'A separate draft used to test administrator rejection.',
+          locality: 'Kigali',
+          country_code: 'RW',
+          evidence: [],
+        },
+      }),
+    });
+    assert.equal(rejectionDraftResponse.status, 201);
+    const rejectionDraft = await rejectionDraftResponse.json();
+
+    // Administrator can reject a pending draft with a reason
+    const rejectDraft = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${rejectionDraft.id}/reject`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({ reason: 'The submitted information could not be verified.' }),
+    });
+    assert.equal(rejectDraft.status, 200);
+    const rejectedResult = await rejectDraft.json();
+    assert.equal(rejectedResult.status, 'rejected');
+
+    // A rejected draft cannot be rejected again
+    const rejectAgain = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${rejectionDraft.id}/reject`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({ reason: 'Repeated rejection attempt.' }),
+    });
+    assert.equal(rejectAgain.status, 409);
+
+    // Rejecting without a valid reason is not allowed
+    const invalidRejectReason = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${rejectionDraft.id}/reject`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({ reason: 'No' }),
+    });
+    assert.equal(invalidRejectReason.status, 400);
+
+    // Invalid IDs are rejected by both decision endpoints
+    const invalidApproveId = await fetch(`${baseUrl}/api/admin/ai-place-drafts/not-a-valid-id/approve`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({}),
+    });
+    assert.equal(invalidApproveId.status, 404);
+
+    const invalidRejectId = await fetch(`${baseUrl}/api/admin/ai-place-drafts/not-a-valid-id/reject`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({ reason: 'Invalid identifier test.' }),
+    });
+    assert.equal(invalidRejectId.status, 404);
+
+    // Moderator and member cannot approve or reject AI drafts
+    for (const [role, headers] of [['moderator', modHeader], ['member', authHeader]]) {
+      const deniedApprove = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}/approve`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      assert.equal(deniedApprove.status, 403, `${role} must not approve AI drafts`);
+
+      const deniedReject = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${rejectionDraft.id}/reject`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ reason: 'Permission test rejection.' }),
+      });
+      assert.equal(deniedReject.status, 403, `${role} must not reject AI drafts`);
+    }
+
+    const unauthenticatedApprove = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthenticatedApprove.status, 401);
+
+    const unauthenticatedReject = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${rejectionDraft.id}/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Unauthenticated rejection test.' }),
+    });
+    assert.equal(unauthenticatedReject.status, 401);
+    // Non-administrators cannot edit AI drafts
+    for (const [role, headers] of [['moderator', modHeader], ['member', authHeader]]) {
+      const deniedEdit = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(editedDraftPayload),
+      });
+      assert.equal(deniedEdit.status, 403, `${role} must not edit AI drafts`);
+    }
+
+    // Unauthenticated users cannot edit AI drafts
+    const unauthenticatedEdit = await fetch(`${baseUrl}/api/admin/ai-place-drafts/${createdDraft.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(editedDraftPayload),
+    });
+    assert.equal(unauthenticatedEdit.status, 401);
+
+    // Invalid draft IDs must be rejected
+    const invalidDraftIdEdit = await fetch(`${baseUrl}/api/admin/ai-place-drafts/not-a-valid-id`, {
+      method: 'PATCH',
+      headers: adminHeader,
+      body: JSON.stringify(editedDraftPayload),
+    });
+    assert.equal(invalidDraftIdEdit.status, 404);
+    for (const [role, headers] of [['moderator', modHeader], ['member', authHeader]]) {
+      const deniedCreate = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(draftPayload),
+      });
+      assert.equal(deniedCreate.status, 403, `${role} must not create AI drafts`);
+
+      const deniedList = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+        headers,
+      });
+      assert.equal(deniedList.status, 403, `${role} must not list AI drafts`);
+    }
+
+    const unauthenticatedList = await fetch(`${baseUrl}/api/admin/ai-place-drafts`);
+    assert.equal(unauthenticatedList.status, 401);
+
+    const invalidLocation = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({
+        draft: {
+          name: 'Invalid Location Cafe',
+          country_code: 'RW',
+        },
+      }),
+    });
+    assert.equal(invalidLocation.status, 400);
+
+    const invalidWebsite = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({
+        draft: {
+          name: 'Invalid Website Cafe',
+          locality: 'Kigali',
+          country_code: 'RW',
+          website_url: 'javascript:alert(1)',
+        },
+      }),
+    });
+    assert.equal(invalidWebsite.status, 400);
+
+    const invalidEmail = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({
+        draft: {
+          name: 'Invalid Email Cafe',
+          locality: 'Kigali',
+          country_code: 'RW',
+          email: 'not-an-email',
+        },
+      }),
+    });
+    assert.equal(invalidEmail.status, 400);
+
+        const invalidOperatingStatus = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({
+        draft: {
+          name: 'Invalid Status Cafe',
+          locality: 'Kigali',
+          country_code: 'RW',
+          operating_status: 'under_construction',
+        },
+      }),
+    });
+    assert.equal(invalidOperatingStatus.status, 400);
+
+    const invalidEvidence = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({
+        draft: {
+          name: 'Invalid Evidence Cafe',
+          locality: 'Kigali',
+          country_code: 'RW',
+          evidence: 'this should be an array',
+        },
+      }),
+    });
+    assert.equal(invalidEvidence.status, 400);
+    const invalidCoordinates = await fetch(`${baseUrl}/api/admin/ai-place-drafts`, {
+      method: 'POST',
+      headers: adminHeader,
+      body: JSON.stringify({
+        draft: {
+          name: 'Invalid Coordinates Cafe',
+          locality: 'Kigali',
+          country_code: 'RW',
+          latitude: 91,
+          longitude: 30,
+        },
+      }),
+    });
+    assert.equal(invalidCoordinates.status, 400);
+  }
   // 4. Role enumeration & guideline history redaction & operator injection & mass assignment
   {
     const unauthRoles = await fetch(`${baseUrl}/api/data/query`, {

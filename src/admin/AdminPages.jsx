@@ -211,9 +211,9 @@ function ReviewModerationQueue() {
   return <section className="moderation-section">
     <div className="section-heading"><div><p className="eyebrow">Community safety</p><h2>Review queue</h2></div><button className="button button-light" onClick={loadQueue}>Refresh <ArrowRight size={14} /></button></div>
     <p className="settings-note">Apply the published Community and Review Policies consistently. A low rating, negative experience, disagreement, embarrassment or reputational impact is never itself a policy violation. Approve only genuine place photos with no people or visible faces.</p>
-    {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}{loading && <p role="status">Loading moderator queue…</p>}
+    {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}{loading && <p role="status">Loading moderator queueâ€¦</p>}
     <div className="moderation-list">{reviews.map((review) => <article className="moderation-card" key={review.id}>
-      <div className="moderation-meta"><span>{review.place?.name || 'Unknown place'}</span><span>{review.author?.display_name || 'Former member'} · {new Date(review.created_at).toLocaleDateString()}</span></div>
+      <div className="moderation-meta"><span>{review.place?.name || 'Unknown place'}</span><span>{review.author?.display_name || 'Former member'} Â· {new Date(review.created_at).toLocaleDateString()}</span></div>
       <h3>{review.title}</h3><div className="moderation-rating">Overall: {review.overall_rating}/5</div><p>{review.body}</p>
       {review.media.length > 0 && <div className="review-photos">{review.media.map((photo) => <img key={photo.object_path} src={photo.url} alt="Photo submitted with this review" loading="lazy" onError={hideUnavailableImage} />)}</div>}
       <div className="moderation-controls"><button className="button button-dark" disabled={busyId === review.id} onClick={() => setReviewDecision({ review, decision: 'publish' })}><Check size={15} /> Publish</button><button className="button button-danger" disabled={busyId === review.id} onClick={() => setReviewDecision({ review, decision: 'remove' })}><X size={15} /> Remove for policy violation</button></div>
@@ -228,7 +228,7 @@ function ReviewModerationQueue() {
 
     <div className="section-heading cases-heading"><div><p className="eyebrow">Community conversations</p><h2>Comments awaiting review</h2></div></div>
     {!loading && !comments.length && <p className="settings-note">There are no comments waiting for review.</p>}
-    <div className="moderation-list">{comments.map((comment) => <article className="moderation-card" key={comment.id}><div className="moderation-meta"><span>{comment.review?.title || 'Review discussion'}</span><span>{comment.author?.display_name || 'Former member'} · {new Date(comment.created_at).toLocaleDateString()}</span></div><p>{comment.body}</p><div className="moderation-controls"><button className="button button-dark" disabled={busyId === comment.id} onClick={() => moderateComment(comment, 'publish')}><Check size={15} /> Publish</button><button className="button button-danger" disabled={busyId === comment.id} onClick={() => moderateComment(comment, 'remove')}><X size={15} /> Remove</button></div></article>)}</div>
+    <div className="moderation-list">{comments.map((comment) => <article className="moderation-card" key={comment.id}><div className="moderation-meta"><span>{comment.review?.title || 'Review discussion'}</span><span>{comment.author?.display_name || 'Former member'} Â· {new Date(comment.created_at).toLocaleDateString()}</span></div><p>{comment.body}</p><div className="moderation-controls"><button className="button button-dark" disabled={busyId === comment.id} onClick={() => moderateComment(comment, 'publish')}><Check size={15} /> Publish</button><button className="button button-danger" disabled={busyId === comment.id} onClick={() => moderateComment(comment, 'remove')}><X size={15} /> Remove</button></div></article>)}</div>
 
     <div className="section-heading cases-heading"><div><p className="eyebrow">Member reports</p><h2>Open cases</h2></div></div>
     {!loading && !reports.length && <p className="settings-note">There are no open reports.</p>}
@@ -236,7 +236,7 @@ function ReviewModerationQueue() {
       const report = item.report;
       const target = report?.review?.title || report?.place?.name || report?.comment?.body || 'Community content';
       return <article className="moderation-card" key={item.id}>
-        <div className="moderation-meta"><span>{report?.reason?.replaceAll('_', ' ')}</span><span>{item.status.replaceAll('_', ' ')} · {new Date(item.created_at).toLocaleDateString()}</span></div>
+        <div className="moderation-meta"><span>{report?.reason?.replaceAll('_', ' ')}</span><span>{item.status.replaceAll('_', ' ')} Â· {new Date(item.created_at).toLocaleDateString()}</span></div>
         <h3>{target}</h3>
         {report?.review?.body && <blockquote className="reported-content">{report.review.body}</blockquote>}
         <p><b>Report:</b> {report?.details}</p>
@@ -260,7 +260,7 @@ function ReviewModerationQueue() {
     <div className="section-heading cases-heading"><div><p className="eyebrow">Listing integrity</p><h2>Missing places</h2></div></div>
     <p className="settings-note">Check submitted photos for authenticity and relevance; images with people or visible faces must not be approved.</p>
     {!loading && !placeSuggestions.length && <p className="settings-note">There are no place suggestions waiting for review.</p>}
-    <div className="moderation-list">{placeSuggestions.map((item) => <article className="moderation-card" key={item.id}><div className="moderation-meta"><span>{[item.category?.name, item.subcategory?.name].filter(Boolean).join(' · ')}</span><span>{new Date(item.created_at).toLocaleDateString()}</span></div><h3>{item.candidate_name}</h3><p>{[item.address_line1, item.locality, item.district, item.region, item.country_name || item.country_code].filter(Boolean).join(', ') || 'No address supplied'}</p>{item.description && <p>{item.description}</p>}{item.media?.length > 0 && <div className="review-photos">{item.media.map((photo) => <img key={photo.object_path} src={photo.url} alt={photo.alt_text || `Photo submitted for ${item.candidate_name}`} loading="lazy" onError={hideUnavailableImage} />)}</div>}{item.evidence_url && <a className="text-link" href={item.evidence_url} target="_blank" rel="noreferrer">Review evidence <ArrowUpRight size={13} /></a>}<div className="moderation-controls"><button className="button button-dark" disabled={busyId === item.id} onClick={() => moderateListing(item, 'place_suggestion', 'accepted')}><Check size={15} /> Approve listing</button><button className="button button-danger" disabled={busyId === item.id} onClick={() => moderateListing(item, 'place_suggestion', 'rejected')}><X size={15} /> Reject</button></div></article>)}</div>
+    <div className="moderation-list">{placeSuggestions.map((item) => <article className="moderation-card" key={item.id}><div className="moderation-meta"><span>{[item.category?.name, item.subcategory?.name].filter(Boolean).join(' Â· ')}</span><span>{new Date(item.created_at).toLocaleDateString()}</span></div><h3>{item.candidate_name}</h3><p>{[item.address_line1, item.locality, item.district, item.region, item.country_name || item.country_code].filter(Boolean).join(', ') || 'No address supplied'}</p>{item.description && <p>{item.description}</p>}{item.media?.length > 0 && <div className="review-photos">{item.media.map((photo) => <img key={photo.object_path} src={photo.url} alt={photo.alt_text || `Photo submitted for ${item.candidate_name}`} loading="lazy" onError={hideUnavailableImage} />)}</div>}{item.evidence_url && <a className="text-link" href={item.evidence_url} target="_blank" rel="noreferrer">Review evidence <ArrowUpRight size={13} /></a>}<div className="moderation-controls"><button className="button button-dark" disabled={busyId === item.id} onClick={() => moderateListing(item, 'place_suggestion', 'accepted')}><Check size={15} /> Approve listing</button><button className="button button-danger" disabled={busyId === item.id} onClick={() => moderateListing(item, 'place_suggestion', 'rejected')}><X size={15} /> Reject</button></div></article>)}</div>
 
     <div className="section-heading cases-heading"><div><p className="eyebrow">Listing corrections</p><h2>Factual updates</h2></div></div>
     {!loading && !placeCorrections.length && <p className="settings-note">There are no correction requests waiting for review.</p>}
@@ -280,7 +280,7 @@ function ReviewDecisionForm({ decision, busy, onCancel, onSubmit }) {
       : 'Record the policy check and context for this publication decision.'}</p>
     {decision === 'remove' && <label className="form-section"><span className="field-label">Policy violation</span><select required value={violation} onChange={(event) => setViolation(event.target.value)}><option value="">Select a rule</option><option value="harassment">Harassment or abuse</option><option value="spam">Spam or advertising</option><option value="privacy">Personal information exposure</option><option value="impersonation">Impersonation</option><option value="misleading_content">Demonstrably misleading content</option><option value="conflict_of_interest">Undisclosed conflict of interest</option><option value="irrelevant">Irrelevant content</option><option value="other_policy_violation">Other published policy violation</option></select></label>}
     <label className="form-section"><span className="field-label">Evidence and reason</span><textarea required minLength={10} maxLength={1200} rows={3} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Describe the specific evidence and applicable policy rule." /></label>
-    <div className="moderation-controls"><button className="button button-dark" disabled={busy || reason.trim().length < 10 || (decision === 'remove' && !violation)}>{busy ? 'Recording…' : 'Record decision'}</button><button type="button" className="button button-light" onClick={onCancel}>Cancel</button></div>
+    <div className="moderation-controls"><button className="button button-dark" disabled={busy || reason.trim().length < 10 || (decision === 'remove' && !violation)}>{busy ? 'Recordingâ€¦' : 'Record decision'}</button><button type="button" className="button button-light" onClick={onCancel}>Cancel</button></div>
   </form>;
 }
 
@@ -355,12 +355,12 @@ export function AppealsPage() {
   };
   return <div className="page-shell operations-page">
     <p className="eyebrow"><span className="eyebrow-line" /> Your moderation options</p><h1>Fair review.<br /><em>Clear process.</em></h1>
-    <p className="collection-intro">Appeals are reviewed by an authorized moderator who did not make the original decision where possible. A listed business cannot appeal on a reviewer’s behalf or request the removal of criticism merely because it is negative.</p>
-    {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}{loading && <p role="status">Loading your moderation options…</p>}
+    <p className="collection-intro">Appeals are reviewed by an authorized moderator who did not make the original decision where possible. A listed business cannot appeal on a reviewerâ€™s behalf or request the removal of criticism merely because it is negative.</p>
+    {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}{loading && <p role="status">Loading your moderation optionsâ€¦</p>}
     {followups.length > 0 && <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Reporter follow-up</p><h2>More information requested</h2></div></div>{followups.map((item) => <article className="moderation-card" key={item.id}><b>{item.reason.replaceAll('_', ' ')}</b><p>{item.requested_information}</p><p>{item.details}</p><form className="moderation-decision-form" onSubmit={(event) => void sendFollowup(event, item.id)}><label className="form-section"><span className="field-label">Additional information</span><textarea name="response" minLength={10} maxLength={1200} required rows={3} /></label><button className="button button-dark" disabled={busy}>Send information</button></form></article>)}</section>}
     <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Appeal a moderation decision</p><h2>Submit an appeal</h2></div></div>
       {actions.length ? <form className="moderation-decision-form" onSubmit={submitAppeal}>
-        <label className="form-section"><span className="field-label">Decision to appeal</span><select name="action_id" required value={actionId} onChange={(event) => setActionId(event.target.value)}><option value="">Choose a decision</option>{actions.map((action) => <option value={action.id} key={action.id}>{action.target_label} · {action.action.replaceAll('_', ' ')} · {new Date(action.created_at).toLocaleDateString()}</option>)}</select></label>
+        <label className="form-section"><span className="field-label">Decision to appeal</span><select name="action_id" required value={actionId} onChange={(event) => setActionId(event.target.value)}><option value="">Choose a decision</option>{actions.map((action) => <option value={action.id} key={action.id}>{action.target_label} Â· {action.action.replaceAll('_', ' ')} Â· {new Date(action.created_at).toLocaleDateString()}</option>)}</select></label>
         <label className="form-section"><span className="field-label">Why should this decision be reconsidered?</span><textarea name="appeal_reason" minLength={20} maxLength={2000} required rows={5} /></label>
         <label className="form-section"><span className="field-label">Supporting evidence link (optional)</span><input name="evidence_url" type="url" pattern="https://.*" placeholder="https://" /></label>
         <button className="button button-dark" disabled={busy || !actionId}>Submit appeal <ArrowRight size={15} /></button>
@@ -373,6 +373,255 @@ export function AppealsPage() {
   </div>;
 }
 
+async function aiDraftRequest(path, options = {}) {
+  const { data: { session } = {} } = await supabase.auth.getSession();
+  if (!session?.access_token) throw new Error('Please sign in again.');
+
+  const apiBase = (import.meta.env.VITE_MONGO_API_URL || '/api').replace(/\/$/, '');
+  const response = await fetch(`${apiBase}${path}`, {
+    ...options,
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${session.access_token}`,
+      ...(options.headers || {}),
+    },
+  });
+
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.message || `Request failed (${response.status}).`);
+  return payload;
+}
+
+function AIPlaceDrafts() {
+  const [drafts, setDrafts] = useState([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [editJson, setEditJson] = useState('');
+  const [savedEditJson, setSavedEditJson] = useState('');
+  const [newJson, setNewJson] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  const loadDrafts = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await aiDraftRequest('/admin/ai-place-drafts?status=pending');
+      setDrafts(result.drafts || []);
+      setError('');
+    } catch (loadError) {
+      setError(loadError.message || 'Could not load AI drafts.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDrafts();
+  }, [loadDrafts]);
+
+  const selectDraft = (draft) => {
+    setSelectedId(draft.id);
+    const serialized = JSON.stringify({
+      ...draft.data,
+      evidence: draft.evidence || [],
+    }, null, 2);
+    setEditJson(serialized);
+    setSavedEditJson(serialized);
+    setError('');
+    setMessage('');
+  };
+
+  const createDraft = async (event) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const draft = JSON.parse(newJson);
+      await aiDraftRequest('/admin/ai-place-drafts', {
+        method: 'POST',
+        body: JSON.stringify({ draft: { ...draft, model: 'qwen3:1.7b' } }),
+      });
+      setNewJson('');
+      setMessage('AI draft submitted for administrator review.');
+      await loadDrafts();
+    } catch (createError) {
+      setError(createError.message || 'Could not submit the draft. Check the JSON.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveDraft = async () => {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const draft = JSON.parse(editJson);
+      await aiDraftRequest(`/admin/ai-place-drafts/${selectedId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ draft }),
+      });
+      const savedJson = JSON.stringify(draft, null, 2);
+      setEditJson(savedJson);
+      setSavedEditJson(savedJson);
+      setMessage('Draft changes saved.');
+      await loadDrafts();
+    } catch (saveError) {
+      setError(saveError.message || 'Could not save the draft. Check the JSON.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const approveDraft = async () => {
+    if (editJson !== savedEditJson) {
+      setError('Save your edits before approving this draft.');
+      return;
+    }
+    if (!window.confirm('Approve this draft and publish the place as unverified?')) return;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await aiDraftRequest(`/admin/ai-place-drafts/${selectedId}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setSelectedId('');
+      setEditJson('');
+      setMessage(`Place published successfully. Place ID: ${result.id}`);
+      await loadDrafts();
+    } catch (approveError) {
+      setError(approveError.message || 'Could not approve the draft.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rejectDraft = async () => {
+    const reason = window.prompt('Why are you rejecting this AI draft? (At least 10 characters)');
+    if (reason === null) return;
+    if (reason.trim().length < 10) {
+      setError('Please enter a rejection reason of at least 10 characters.');
+      return;
+    }
+
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await aiDraftRequest(`/admin/ai-place-drafts/${selectedId}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      });
+      setSelectedId('');
+      setEditJson('');
+      setMessage('AI draft rejected.');
+      await loadDrafts();
+    } catch (rejectError) {
+      setError(rejectError.message || 'Could not reject the draft.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectedDraft = drafts.find((draft) => draft.id === selectedId);
+
+  return <section className="category-management">
+    <div className="section-heading">
+      <div>
+        <p className="eyebrow">AI-assisted discovery</p>
+        <h2>AI place drafts</h2>
+      </div>
+      <button type="button" className="text-link" onClick={() => void loadDrafts()} disabled={loading || busy}>
+        Refresh
+      </button>
+    </div>
+
+    <p className="settings-note">
+      AI suggestions are not verified facts. Check the address, contact details and evidence before publishing.
+      Approved places remain marked unverified.
+    </p>
+
+    {error && <p className="form-error" role="alert">{error}</p>}
+    {message && <p className="auth-feedback" role="status">{message}</p>}
+
+    <form className="moderation-decision-form" onSubmit={createDraft}>
+      <label className="form-section">
+        <span className="field-label">Submit a locally generated AI draft (JSON)</span>
+        <textarea
+          value={newJson}
+          onChange={(event) => setNewJson(event.target.value)}
+          rows={7}
+          placeholder={'Paste the AI draft JSON here, including name, locality and evidence.'}
+          required
+        />
+      </label>
+      <button className="button button-dark" type="submit" disabled={busy || !newJson.trim()}>
+        Submit draft for review
+      </button>
+    </form>
+
+    <div className="admin-history-list">
+      {loading && <p>Loading AI drafts...</p>}
+      {!loading && drafts.length === 0 && <p className="settings-note">There are no pending AI drafts.</p>}
+
+      {drafts.map((draft) => (
+        <article className="admin-history-entry" key={draft.id}>
+          <b>{draft.data?.name || 'Unnamed place'}</b>
+          <p>{[draft.data?.locality, draft.data?.district, draft.data?.country_code].filter(Boolean).join(', ')}</p>
+          <p>{draft.data?.description || 'No description provided.'}</p>
+          <button type="button" className="text-link" onClick={() => selectDraft(draft)}>
+            {selectedId === draft.id ? 'Currently selected' : 'Review and edit'}
+          </button>
+          {selectedId === draft.id && (
+            <div className="moderation-decision-form">
+              <label className="form-section">
+                <span className="field-label">Edit draft information (JSON)</span>
+                <textarea
+                  value={editJson}
+                  onChange={(event) => setEditJson(event.target.value)}
+                  rows={14}
+                  spellCheck={false}
+                />
+              </label>
+
+              {draft.evidence?.length > 0 && (
+                <div className="form-section">
+                  <span className="field-label">Supporting evidence</span>
+                  {draft.evidence.map((item, index) => (
+                    <p key={`${draft.id}-evidence-${index}`}>
+                      <a href={item.url} target="_blank" rel="noopener noreferrer">
+                        {item.title || item.url}
+                      </a>
+                      {item.note && <span> — {item.note}</span>}
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              <button type="button" className="button button-dark" disabled={busy} onClick={() => void saveDraft()}>
+                Save edits
+              </button>
+              {editJson !== savedEditJson && (
+                <p className="settings-note">You have unsaved changes. Save edits before approving.</p>
+              )}
+              <button type="button" className="button button-dark" disabled={busy || editJson !== savedEditJson} onClick={() => void approveDraft()}>
+                Approve and publish
+              </button>
+              <button type="button" className="text-link" disabled={busy} onClick={() => void rejectDraft()}>
+                Reject draft
+              </button>
+            </div>
+          )}
+        </article>
+      ))}
+    </div>
+  </section>;
+}
 export function AdminDashboard() {
   const { user } = useAuth();
   const [members, setMembers] = useState([]);
@@ -414,13 +663,14 @@ export function AdminDashboard() {
   };
 
   const filteredMembers = members.filter((member) => `${member.display_name} ${member.handle} ${member.user_roles.map((item) => item.role).join(' ')}`.toLowerCase().includes(memberFilter.toLowerCase()));
-  return <div className="page-shell operations-page"><p className="eyebrow"><span className="eyebrow-line" /> Platform administration</p><h1>Stewardship<br /><em>with boundaries.</em></h1><p className="collection-intro">Administrative access is reserved for explicitly assigned LENS staff. There is no business-owner or listing-owner role.</p><div className="admin-roles-note"><ShieldCheck size={19} /><p>Roles are assigned with a server-checked database function. A person’s employment or ownership of a listed organisation does not grant contributor, moderator or administrative privileges.</p></div>
+  return <div className="page-shell operations-page"><p className="eyebrow"><span className="eyebrow-line" /> Platform administration</p><h1>Stewardship<br /><em>with boundaries.</em></h1><p className="collection-intro">Administrative access is reserved for explicitly assigned LENS staff. There is no business-owner or listing-owner role.</p><div className="admin-roles-note"><ShieldCheck size={19} /><p>Roles are assigned with a server-checked database function. A personâ€™s employment or ownership of a listed organisation does not grant contributor, moderator or administrative privileges.</p></div>
     <PlatformOverview />
     <PlatformConfiguration />
     <ModerationHistory />
     <CommunityGuidelinesManager />
     <PlaceDirectoryManager />
-    <PlaceCategoryManager /><RatingCriteriaManager />{error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}{loading && <p role="status">Loading member roles…</p>}
+    <AIPlaceDrafts />
+    <PlaceCategoryManager /><RatingCriteriaManager />{error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}{loading && <p role="status">Loading member rolesâ€¦</p>}
     <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Access control</p><h2>User management</h2></div><ShieldCheck size={21} /></div><label className="form-section admin-filter"><span className="field-label">Filter by name, handle or role</span><input value={memberFilter} onChange={(event) => setMemberFilter(event.target.value)} placeholder="Search members" /></label>
     <div className="admin-member-list">{filteredMembers.map((member) => { const roles = member.user_roles.map((item) => item.role); return <article className="admin-member" key={member.id}><div><h2>{member.display_name}</h2><Link to={`/profile/${member.handle}`}>@{member.handle}</Link><div className="admin-role-list">{roles.map((role) => <span key={role}>{role.replaceAll('_', ' ')}</span>)}</div></div><div className="admin-role-actions">{['staff', 'moderator', 'administrator'].map((role) => <button key={role} className="text-link" type="button" disabled={busyId === member.id || (member.id === user.id && role === 'administrator' && roles.includes(role))} onClick={() => changeRole(member, role, !roles.includes(role))}>{roles.includes(role) ? `Remove ${role}` : `Grant ${role}`}</button>)}</div></article>; })}</div>
     </section>
@@ -442,15 +692,15 @@ function PlatformOverview() {
     return () => { active = false; };
   }, []);
   const cards = [
-    ['New accounts · 30 days', 'new_accounts_30d'],
-    ['Active contributors · 30 days', 'active_contributors_30d'],
-    ['Reviews submitted · 30 days', 'reviews_submitted_30d'],
+    ['New accounts Â· 30 days', 'new_accounts_30d'],
+    ['Active contributors Â· 30 days', 'active_contributors_30d'],
+    ['Reviews submitted Â· 30 days', 'reviews_submitted_30d'],
     ['Published places', 'published_places'],
     ['Reports awaiting review', 'reports_awaiting_review'],
     ['Suspicious activity alerts', 'suspicious_activity_alerts'],
   ];
   return <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Live database totals</p><h2>Platform overview</h2></div><Activity size={21} /></div>
-    {error && <p className="form-error" role="alert">{error}</p>}{loading && <p role="status">Loading live statistics…</p>}
+    {error && <p className="form-error" role="alert">{error}</p>}{loading && <p role="status">Loading live statisticsâ€¦</p>}
     {metrics && <div className="admin-metric-grid">{cards.map(([label, key]) => <article className="admin-metric" key={key}><span>{label}</span><b>{Number(metrics[key]).toLocaleString()}</b></article>)}
       <article className="admin-metric"><span>Median moderation response</span><b>{metrics.median_moderation_response_hours == null ? '—' : `${metrics.median_moderation_response_hours} h`}</b></article>
     </div>}
@@ -472,7 +722,7 @@ function PlaceDirectoryManager() {
   }, []);
   useEffect(() => { void load(); }, [load]);
   const updateStatus = async (place, status) => {
-    const reason = window.prompt(`Why should “${place.name}” be changed to ${status}?`);
+    const reason = window.prompt(`Why should â€œ${place.name}â€ be changed to ${status}?`);
     if (reason === null) return;
     setBusyId(place.id);
     setError('');
@@ -490,7 +740,7 @@ function PlaceDirectoryManager() {
     <p className="settings-note">Directory status changes are reason-recorded and audited. Review text, customer ratings and review visibility are not editable from listing management.</p>
     {error && <p className="form-error" role="alert">{error}</p>}
     <label className="form-section admin-filter"><span className="field-label">Filter place name, category or status</span><input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search directory" /></label>
-    <div className="admin-setting-list">{filteredPlaces.map((place) => <article className="admin-setting" key={place.id}><div><b>{place.name}</b><small>{place.category?.name || 'Uncategorized'} · /{place.slug} · {place.status}</small></div><select aria-label={`Set listing status for ${place.name}`} value={place.status} disabled={busyId === place.id} onChange={(event) => void updateStatus(place, event.target.value)}><option value="draft">Draft</option><option value="published">Published</option><option value="suspended">Suspended</option><option value="archived">Archived</option></select></article>)}</div>
+    <div className="admin-setting-list">{filteredPlaces.map((place) => <article className="admin-setting" key={place.id}><div><b>{place.name}</b><small>{place.category?.name || 'Uncategorized'} Â· /{place.slug} Â· {place.status}</small></div><select aria-label={`Set listing status for ${place.name}`} value={place.status} disabled={busyId === place.id} onChange={(event) => void updateStatus(place, event.target.value)}><option value="draft">Draft</option><option value="published">Published</option><option value="suspended">Suspended</option><option value="archived">Archived</option></select></article>)}</div>
     {!places.length && <p className="settings-note">No place records are available.</p>}
   </section>;
 }
@@ -508,7 +758,7 @@ function PlatformConfiguration() {
   useEffect(() => { void load(); }, [load]);
   const updateSetting = async (setting) => {
     const nextValue = setting.setting_key === 'moderation_response_target_hours'
-      ? Number(window.prompt('Set the moderation response target in hours (1–720):', String(setting.setting_value)))
+      ? Number(window.prompt('Set the moderation response target in hours (1â€“720):', String(setting.setting_value)))
       : !setting.setting_value;
     if (setting.setting_key === 'moderation_response_target_hours' && (!Number.isInteger(nextValue) || nextValue < 1 || nextValue > 720)) {
       setError('Enter a whole number between 1 and 720.');
@@ -530,7 +780,7 @@ function PlatformConfiguration() {
   };
   return <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Operational controls</p><h2>System configuration</h2></div><Settings size={21} /></div>
     {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}
-    <div className="admin-setting-list">{settings.map((setting) => <article className="admin-setting" key={setting.setting_key}><div><b>{setting.setting_key.replaceAll('_', ' ')}</b><small>Current value: {String(setting.setting_value).replaceAll('"', '')}</small></div><button className="button button-light" type="button" disabled={busy === setting.setting_key} onClick={() => updateSetting(setting)}>{busy === setting.setting_key ? 'Saving…' : 'Change setting'}</button></article>)}</div>
+    <div className="admin-setting-list">{settings.map((setting) => <article className="admin-setting" key={setting.setting_key}><div><b>{setting.setting_key.replaceAll('_', ' ')}</b><small>Current value: {String(setting.setting_value).replaceAll('"', '')}</small></div><button className="button button-light" type="button" disabled={busy === setting.setting_key} onClick={() => updateSetting(setting)}>{busy === setting.setting_key ? 'Savingâ€¦' : 'Change setting'}</button></article>)}</div>
     <p className="settings-note">Disabling reports or review submissions takes effect at the database boundary, not only in the interface.</p>
   </section>;
 }
@@ -575,10 +825,10 @@ function CommunityGuidelinesManager() {
     }
     setBusy(false);
   };
-  return <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Public rules · version {version || '—'}</p><h2>Community guideline management</h2></div><ShieldCheck size={21} /></div>
+  return <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Public rules Â· version {version || '—'}</p><h2>Community guideline management</h2></div><ShieldCheck size={21} /></div>
     <p className="settings-note">Published changes are immediately visible on the public Guidelines page. Each version and its administrative reason is retained in history.</p>
     {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}
-    <form className="moderation-decision-form" onSubmit={save}><label className="form-section"><span className="field-label">Published guideline text</span><textarea required minLength={100} maxLength={15000} rows={12} value={body} onChange={(event) => setBody(event.target.value)} /></label><button className="button button-dark" disabled={busy || body.trim().length < 100}>{busy ? 'Publishing…' : 'Publish new version'}</button></form>
+    <form className="moderation-decision-form" onSubmit={save}><label className="form-section"><span className="field-label">Published guideline text</span><textarea required minLength={100} maxLength={15000} rows={12} value={body} onChange={(event) => setBody(event.target.value)} /></label><button className="button button-dark" disabled={busy || body.trim().length < 100}>{busy ? 'Publishingâ€¦' : 'Publish new version'}</button></form>
     <div className="admin-history-list">{history.map((item) => <article className="admin-history-entry" key={item.version}><time>{new Date(item.created_at).toLocaleString()}</time><b>Version {item.version}</b><p>{item.reason}</p></article>)}</div>
   </section>;
 }
@@ -603,7 +853,7 @@ function ModerationHistory() {
   }, []);
   return <section className="category-management"><div className="section-heading"><div><p className="eyebrow">Append-only records</p><h2>Moderation & audit history</h2></div><Clock3 size={21} /></div>
     {error && <p className="form-error" role="alert">{error}</p>}
-    <div className="admin-history-list">{entries.map((entry) => <article className="admin-history-entry" key={`${entry.source}-${entry.id}`}><time>{new Date(entry.created_at).toLocaleString()}</time><b>{entry.action.replaceAll('_', ' ')}</b><span>{entry.source === 'moderation' ? `${entry.target_type} · ${entry.target_id || '—'}` : `${entry.entity_type} · ${entry.entity_id || '—'}`}</span><p>{entry.reason || (entry.changed_fields || []).join(', ') || 'Recorded change'}</p><small>Actor: {entry.actor_id || 'system'}</small></article>)}</div>
+    <div className="admin-history-list">{entries.map((entry) => <article className="admin-history-entry" key={`${entry.source}-${entry.id}`}><time>{new Date(entry.created_at).toLocaleString()}</time><b>{entry.action.replaceAll('_', ' ')}</b><span>{entry.source === 'moderation' ? `${entry.target_type} Â· ${entry.target_id || '—'}` : `${entry.entity_type} Â· ${entry.entity_id || '—'}`}</span><p>{entry.reason || (entry.changed_fields || []).join(', ') || 'Recorded change'}</p><small>Actor: {entry.actor_id || 'system'}</small></article>)}</div>
     <p className="settings-note">Audit records are read-only to all application roles. Moderation decisions retain the decision maker, affected record, timestamp, changed fields and documented reason.</p>
   </section>;
 }
@@ -672,7 +922,7 @@ function PlaceCategoryManager() {
     <p className="settings-note">Administrators can add categories and one level of subcategories. Disabling a category removes it from public search without deleting listing history.</p>
     {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}
     <form className="category-create-form" onSubmit={addCategory}><label className="form-section"><span className="field-label">Name</span><input required maxLength={100} value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Community centres" /></label><label className="form-section"><span className="field-label">URL key</span><input required maxLength={100} pattern="[a-z0-9]+(-[a-z0-9]+)*" value={slug} onChange={(event) => setSlug(event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'))} placeholder="community-centres" /></label><label className="form-section"><span className="field-label">Parent category</span><select value={parentId} onChange={(event) => setParentId(event.target.value)}><option value="">Create a top-level category</option>{roots.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><button className="button button-dark" disabled={busy}><Plus size={15} /> Add category</button></form>
-    {loading ? <p role="status">Loading categories…</p> : <div className="managed-category-list">{roots.map((root) => <div className={`managed-category ${root.is_active ? '' : 'inactive'}`} key={root.id}><div><b>{root.name}</b><small>/{root.slug} · {root.is_active ? 'Active' : 'Hidden'}</small></div><button type="button" className="text-link" disabled={busy} onClick={() => toggleCategory(root)}>{root.is_active ? 'Deactivate' : 'Activate'}</button>{categories.filter((item) => item.parent_id === root.id).map((child) => <div className={`managed-category-child ${child.is_active ? '' : 'inactive'}`} key={child.id}><span>{child.name} <small>/{child.slug}</small></span><button type="button" className="text-link" disabled={busy || !root.is_active} onClick={() => toggleCategory(child)}>{child.is_active ? 'Deactivate' : 'Activate'}</button></div>)}</div>)}</div>}
+    {loading ? <p role="status">Loading categoriesâ€¦</p> : <div className="managed-category-list">{roots.map((root) => <div className={`managed-category ${root.is_active ? '' : 'inactive'}`} key={root.id}><div><b>{root.name}</b><small>/{root.slug} Â· {root.is_active ? 'Active' : 'Hidden'}</small></div><button type="button" className="text-link" disabled={busy} onClick={() => toggleCategory(root)}>{root.is_active ? 'Deactivate' : 'Activate'}</button>{categories.filter((item) => item.parent_id === root.id).map((child) => <div className={`managed-category-child ${child.is_active ? '' : 'inactive'}`} key={child.id}><span>{child.name} <small>/{child.slug}</small></span><button type="button" className="text-link" disabled={busy || !root.is_active} onClick={() => toggleCategory(child)}>{child.is_active ? 'Deactivate' : 'Activate'}</button></div>)}</div>)}</div>}
   </section>;
 }
 
@@ -748,7 +998,6 @@ function RatingCriteriaManager() {
     <p className="settings-note">Criteria are configurable by place category. Deactivating one keeps existing review history intact and stops it appearing in new submissions.</p>
     {error && <p className="form-error" role="alert">{error}</p>}{message && <p className="auth-feedback" role="status">{message}</p>}
     <form className="category-create-form" onSubmit={addCriterion}><label className="form-section"><span className="field-label">Place category</span><select required value={categoryId} onChange={(event) => setCategoryId(event.target.value)}><option value="">Choose category</option>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label><label className="form-section"><span className="field-label">Criterion label</span><input required minLength={2} maxLength={60} value={label} onChange={(event) => { setLabel(event.target.value); setSlug(event.target.value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')); }} placeholder="e.g. Accessibility" /></label><label className="form-section"><span className="field-label">URL key</span><input required maxLength={60} pattern="[a-z0-9]+(-[a-z0-9]+)*" value={slug} onChange={(event) => setSlug(event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'))} placeholder="accessibility" /></label><button className="button button-dark" disabled={busy || !categoryId}><Plus size={15} /> Add criterion</button></form>
-    {loading ? <p role="status">Loading rating criteria…</p> : <div className="managed-category-list">{categories.map((category) => <div className="managed-category" key={category.id}><div><b>{category.name}</b></div>{criteria.filter((item) => item.category_id === category.id).map((criterion) => <div className={`managed-category-child ${criterion.is_active ? '' : 'inactive'}`} key={criterion.id}><span>{criterion.label} <small>/{criterion.slug} · {criterion.is_active ? 'Active' : 'Inactive'}</small></span><button type="button" className="text-link" disabled={busy} onClick={() => toggleCriterion(criterion)}>{criterion.is_active ? 'Deactivate' : 'Activate'}</button></div>)}</div>)}</div>}
+    {loading ? <p role="status">Loading rating criteriaâ€¦</p> : <div className="managed-category-list">{categories.map((category) => <div className="managed-category" key={category.id}><div><b>{category.name}</b></div>{criteria.filter((item) => item.category_id === category.id).map((criterion) => <div className={`managed-category-child ${criterion.is_active ? '' : 'inactive'}`} key={criterion.id}><span>{criterion.label} <small>/{criterion.slug} Â· {criterion.is_active ? 'Active' : 'Inactive'}</small></span><button type="button" className="text-link" disabled={busy} onClick={() => toggleCriterion(criterion)}>{criterion.is_active ? 'Deactivate' : 'Activate'}</button></div>)}</div>)}</div>}
   </section>;
 }
-
