@@ -302,10 +302,6 @@ class MockCollection {
   }
 
   async updateOne(filter, update, options = {}) {
-    if (options.session?._stageUpdate) {
-      return options.session._stageUpdate(this, filter, update);
-    }
-
     const index = this.docs.findIndex((doc) => matchesFilter(doc, filter));
     if (index === -1) {
       if (options.upsert) {
@@ -471,7 +467,6 @@ export function createMockDb({ persistPath = '' } = {}) {
       let ended = false;
       let active = false;
       let staged = new Map();
-      let stagedUpdates = [];
 
       return {
         _stageInsert(collection, document) {
@@ -480,37 +475,6 @@ export function createMockDb({ persistPath = '' } = {}) {
           }
           if (!staged.has(collection)) staged.set(collection, []);
           staged.get(collection).push(document);
-        },
-                _stageUpdate(collection, filter, update) {
-          if (!active || ended) {
-            throw new Error('Mock transaction session is not active.');
-          }
-
-          const index = collection.docs.findIndex((doc) => matchesFilter(doc, filter));
-
-          if (index === -1) {
-            return {
-              acknowledged: true,
-              matchedCount: 0,
-              modifiedCount: 0,
-              upsertedCount: 0,
-            };
-          }
-
-          const previous = [...stagedUpdates].reverse().find(
-            (item) => item.collection === collection && item.index === index
-          );
-
-          const next = cloneValue(previous?.document ?? collection.docs[index]);
-          collection._applyUpdate(next, update, false);
-          stagedUpdates.push({ collection, index, document: next });
-
-          return {
-            acknowledged: true,
-            matchedCount: 1,
-            modifiedCount: 1,
-            upsertedCount: 0,
-          };
         },
 
         async withTransaction(callback) {
@@ -524,32 +488,25 @@ export function createMockDb({ persistPath = '' } = {}) {
           try {
             const result = await callback();
 
-            // Commit staged updates and inserts synchronously.
-            for (const item of stagedUpdates) {
-              item.collection.docs[item.index] = item.document;
-            }
-
+            // Commit all staged inserts synchronously.
             for (const [collection, documents] of staged.entries()) {
               collection.docs.push(...documents);
             }
 
-            if (staged.size > 0 || stagedUpdates.length > 0) scheduleSave();
+            if (staged.size > 0) scheduleSave();
             return result;
           } catch (error) {
             staged.clear();
-            stagedUpdates = [];
             throw error;
           } finally {
             active = false;
             staged.clear();
-            stagedUpdates = [];
           }
         },
 
         async endSession() {
           active = false;
           staged.clear();
-          stagedUpdates = [];
           ended = true;
         },
       };
